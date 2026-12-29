@@ -1,0 +1,62 @@
+[Unit]
+Description=Hasp Blind Secret Broker Daemon
+Documentation=https://github.com/hasp-vault/hasp
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hasp
+Group=hasp
+
+# Runtime and state directories managed by systemd with strict permissions.
+StateDirectory=hasp
+StateDirectoryMode=0700
+RuntimeDirectory=hasp
+RuntimeDirectoryMode=0750
+ConfigurationDirectory=hasp
+ConfigurationDirectoryMode=0750
+
+# Bind the Unix domain socket under /run/hasp/hasp.sock and keep the optional
+# admin web UI strictly on loopback. Add --ui-listen 127.0.0.1:8443 only when
+# you want local console access.
+ExecStart=/usr/local/bin/haspd \
+  --dir /var/lib/hasp \
+  --socket /run/hasp/hasp.sock \
+  --ui-listen 127.0.0.1:8443
+
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=15s
+
+# File creation mask: owner read/write only by default.
+UMask=0077
+
+# Filesystem and privilege hardening.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+MemoryDenyWriteExecute=no
+ReadWritePaths=/var/lib/hasp /run/hasp
+
+# Drop all Linux capabilities and limit sockets to Unix + IPv4/IPv6.
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @reboot @swap @raw-io
+
+[Install]
+WantedBy=multi-user.target

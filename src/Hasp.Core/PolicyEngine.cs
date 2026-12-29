@@ -1,0 +1,467 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+
+namespace Hasp.Core;
+
+/// <summary>
+/// Atomic persistence layer for <c>policy.json</c> with POSIX 0600 permissions.
+/// </summary>
+public sealed class PolicyStore
+{
+    public const string DefaultPolicyFileName = "policy.json";
+
+    public string PolicyFilePath { get; }
+
+    public PolicyStore(string policyFilePath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(policyFilePath);
+        PolicyFilePath = Path.GetFullPath(policyFilePath);
+    }
+
+    public PolicyDocument LoadOrInitialize()
+    {
+        if (!File.Exists(PolicyFilePath))
+        {
+            var doc = PolicyDocument.CreateDefault();
+            Save(doc);
+            return doc;
+        }
+
+        return Load();
+    }
+
+    public PolicyDocument Load()
+    {
+        if (!File.Exists(PolicyFilePath))
+        {
+            throw new FileNotFoundException("Policy file not found.", PolicyFilePath);
+        }
+
+        var json = File.ReadAllText(PolicyFilePath);
+        return JsonSerializer.Deserialize<PolicyDocument>(json, HaspJson.Indented)
+            ?? throw new InvalidDataException("Policy file deserialized to null.");
+    }
+
+    public void Save(PolicyDocument document)
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        var json = JsonSerializer.Serialize(document, HaspJson.Indented);
+        HaspFileIo.WriteAllTextAtomic(PolicyFilePath, json + "\n", ownerOnly: true);
+    }
+}
+
+/// <summary>
+/// Thread-safe agent profile registry, constant-time bearer token verification,
+/// scope intersection enforcement, and per-profile sliding-window rate limiting.
+/// </summary>
+public sealed class PolicyEngine
+{
+    private readonly Lock _sync = new();
+    private readonly PolicyStore _store;
+    private readonly Dictionary<string, Queue<DateTimeOffset>> _rateWindows = new(StringComparer.OrdinalIgnoreCase);
+    private PolicyDocument _document;
+
+    public string PolicyFilePath => _store.PolicyFilePath;
+
+    public PolicyEngine(PolicyStore store)
+    {
+        _store = store ?? throw new ArgumentNullException(nameof(store));
+        _document = _store.LoadOrInitialize();
+    }
+
+    public static PolicyEngine LoadOrCreate(string directory)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(directory);
+        var fullDir = Path.GetFullPath(directory);
+        HaspFileIo.EnsurePrivateDirectory(fullDir);
+        var store = new PolicyStore(Path.Combine(fullDir, PolicyStore.DefaultPolicyFileName));
+        return new PolicyEngine(store);
+    }
+
+    public PolicyDocument GetDocument()
+    {
+        lock (_sync)
+        {
+            return _document;
+        }
+    }
+
+    public void Reload()
+    {
+        lock (_sync)
+        {
+            _document = _store.LoadOrInitialize();
+        }
+    }
+
+    public (AgentProfile Profile, string RawToken) CreateProfile(
+        string name,
+        IEnumerable<string> scopes,
+        bool allowHttp = true,
+        bool allowExec = false,
+        bool allowRawRead = false,
+        int maxRequestsPerMinute = 60)
+    {
+        var validName = NameValidation.ValidateProfileName(name);
+        var normScopes = NameValidation.NormalizeScopes(scopes, defaultToShared: false);
+        if (normScopes.Length == 0)
+        {
+            throw new ArgumentException("At least one scope must be assigned to an agent profile.", nameof(scopes));
+        }
+
+        if (maxRequestsPerMinute < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxRequestsPerMinute), "Rate limit must be non-negative.");
+        }
+
+        var (rawToken, tokenPrefix, tokenHash) = VaultCrypto.GenerateAgentToken();
+
+        lock (_sync)
+        {
+            if (_document.Profiles.Any(p => string.Equals(p.Name, validName, StringComparison.OrdinalIgnoreCase)))
+            {
+                throw new InvalidOperationException($"Agent profile '{validName}' already exists.");
+            }
+
+            var profile = new AgentProfile(
+                Name: validName,
+                Scopes: normScopes,
+                AllowRawRead: allowRawRead,
+                AllowExec: allowExec,
+                AllowHttp: allowHttp,
+                MaxRequestsPerMinute: maxRequestsPerMinute,
+                TokenHashSha256: tokenHash,
+                TokenPrefix: tokenPrefix,
+                CreatedAt: DateTimeOffset.UtcNow,
+                Revoked: false);
+
+            var updatedProfiles = _document.Profiles
+                .Append(profile)
+                .OrderBy(static p => p.Name, StringComparer.Ordinal)
+                .ToArray();
+
+            _document = _document with
+            {
+                UpdatedAt = DateTimeOffset.UtcNow,
+                Profiles = updatedProfiles
+            };
+
+            _store.Save(_document);
+            return (profile, rawToken);
+        }
+    }
+
+    public (AgentProfile Profile, string RawToken) RotateProfileToken(string name)
+    {
+        var validName = NameValidation.ValidateProfileName(name);
+        var (rawToken, tokenPrefix, tokenHash) = VaultCrypto.GenerateAgentToken();
+
+        lock (_sync)
+        {
+            var index = Array.FindIndex(
+                _document.Profiles,
+                p => string.Equals(p.Name, validName, StringComparison.OrdinalIgnoreCase));
+
+            if (index < 0)
+            {
+                throw new KeyNotFoundException($"Agent profile '{validName}' not found.");
+            }
+
+            var updated = _document.Profiles[index] with
+            {
+                TokenHashSha256 = tokenHash,
+                TokenPrefix = tokenPrefix,
+                Revoked = false
+            };
+
+            var profiles = (AgentProfile[])_document.Profiles.Clone();
+            profiles[index] = updated;
+
+            _document = _document with
+            {
+                UpdatedAt = DateTimeOffset.UtcNow,
+                Profiles = profiles
+            };
+
+            _store.Save(_document);
+            return (updated, rawToken);
+        }
+    }
+
+    public bool RevokeProfile(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return false;
+        }
+
+        lock (_sync)
+        {
+            var index = Array.FindIndex(
+                _document.Profiles,
+                p => string.Equals(p.Name, name.Trim(), StringComparison.OrdinalIgnoreCase));
+
+            if (index < 0)
+            {
+                return false;
+            }
+
+            if (_document.Profiles[index].Revoked)
+            {
+                return true;
+            }
+
+            var profiles = (AgentProfile[])_document.Profiles.Clone();
+            profiles[index] = profiles[index] with { Revoked = true };
+
+            _document = _document with
+            {
+                UpdatedAt = DateTimeOffset.UtcNow,
+                Profiles = profiles
+            };
+
+            _store.Save(_document);
+            return true;
+        }
+    }
+
+    public bool DeleteProfile(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return false;
+        }
+
+        lock (_sync)
+        {
+            var remaining = _document.Profiles
+                .Where(p => !string.Equals(p.Name, name.Trim(), StringComparison.OrdinalIgnoreCase))
+                .ToArray();
+
+            if (remaining.Length == _document.Profiles.Length)
+            {
+                return false;
+            }
+
+            _document = _document with
+            {
+                UpdatedAt = DateTimeOffset.UtcNow,
+                Profiles = remaining
+            };
+
+            _rateWindows.Remove(name.Trim());
+            _store.Save(_document);
+            return true;
+        }
+    }
+
+    public IReadOnlyList<AgentProfile> ListProfiles(bool includeRevoked = true)
+    {
+        lock (_sync)
+        {
+            IEnumerable<AgentProfile> query = _document.Profiles;
+            if (!includeRevoked)
+            {
+                query = query.Where(static p => !p.Revoked);
+            }
+
+            return query.OrderBy(static p => p.Name, StringComparer.Ordinal).ToArray();
+        }
+    }
+
+    public AgentProfile? GetProfile(string name)
+    {
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return null;
+        }
+
+        lock (_sync)
+        {
+            return _document.Profiles.FirstOrDefault(
+                p => string.Equals(p.Name, name.Trim(), StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    /// <summary>
+    /// Authenticates a bearer token via SHA-256 hashing and constant-time comparison across all
+    /// profiles without short-circuiting on the first match.
+    /// </summary>
+    public AgentProfile? AuthenticateToken(string? rawToken)
+    {
+        if (string.IsNullOrWhiteSpace(rawToken))
+        {
+            return null;
+        }
+
+        var tokenBytes = System.Text.Encoding.UTF8.GetBytes(rawToken.Trim());
+        byte[] candidateHash;
+        try
+        {
+            candidateHash = SHA256.HashData(tokenBytes);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(tokenBytes);
+        }
+
+        AgentProfile[] snapshot;
+        lock (_sync)
+        {
+            snapshot = _document.Profiles;
+        }
+
+        AgentProfile? matched = null;
+        try
+        {
+            foreach (var profile in snapshot)
+            {
+                if (string.IsNullOrEmpty(profile.TokenHashSha256) || profile.TokenHashSha256.Length != 64)
+                {
+                    continue;
+                }
+
+                byte[] storedHash;
+                try
+                {
+                    storedHash = Convert.FromHexString(profile.TokenHashSha256);
+                }
+                catch (FormatException)
+                {
+                    continue;
+                }
+
+                var isMatch = CryptographicOperations.FixedTimeEquals(candidateHash, storedHash);
+                if (isMatch && !profile.Revoked)
+                {
+                    matched = profile;
+                }
+            }
+
+            return matched;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(candidateHash);
+        }
+    }
+
+    public bool HasScopeAccess(AgentProfile profile, SecretMetadata secret)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        ArgumentNullException.ThrowIfNull(secret);
+        return HasScopeAccess(profile, secret.Scopes);
+    }
+
+    public bool HasScopeAccess(AgentProfile profile, IEnumerable<string> secretScopes)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        if (profile.Revoked || profile.Scopes is null || profile.Scopes.Length == 0 || secretScopes is null)
+        {
+            return false;
+        }
+
+        var profileScopes = new HashSet<string>(profile.Scopes, StringComparer.OrdinalIgnoreCase);
+        return secretScopes.Any(s => !string.IsNullOrWhiteSpace(s) && profileScopes.Contains(s.Trim()));
+    }
+
+    /// <summary>
+    /// Checks action-level capability for a profile (before checking specific secrets).
+    /// </summary>
+    public AuditDecision AuthorizeAction(AgentProfile profile, string action)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        if (profile.Revoked)
+        {
+            return AuditDecision.DenyPolicy;
+        }
+
+        return action.ToLowerInvariant() switch
+        {
+            "list" or "audit_summary" => AuditDecision.Allow,
+            "http" => profile.AllowHttp ? AuditDecision.Allow : AuditDecision.DenyPolicy,
+            "exec" => profile.AllowExec ? AuditDecision.Allow : AuditDecision.DenyPolicy,
+            "get" => profile.AllowRawRead ? AuditDecision.Allow : AuditDecision.DenyPolicy,
+            _ => AuditDecision.DenyPolicy
+        };
+    }
+
+    /// <summary>
+    /// Enforces profile status, scope intersection, and action-level / secret-level policy.
+    /// Scope isolation is evaluated before raw-read policy so out-of-scope secret flags are never leaked.
+    /// </summary>
+    public AuditDecision AuthorizeSecretAccess(AgentProfile profile, SecretMetadata secret, string action)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        ArgumentNullException.ThrowIfNull(secret);
+
+        if (profile.Revoked)
+        {
+            return AuditDecision.DenyPolicy;
+        }
+
+        if (!HasScopeAccess(profile, secret))
+        {
+            return AuditDecision.DenyScope;
+        }
+
+        return action.ToLowerInvariant() switch
+        {
+            "list" => AuditDecision.Allow,
+            "http" => profile.AllowHttp ? AuditDecision.Allow : AuditDecision.DenyPolicy,
+            "exec" => profile.AllowExec ? AuditDecision.Allow : AuditDecision.DenyPolicy,
+            "get" => profile.AllowRawRead && secret.AllowRawRead ? AuditDecision.Allow : AuditDecision.DenyPolicy,
+            _ => AuditDecision.DenyPolicy
+        };
+    }
+
+    public bool TryConsumeRateLimit(AgentProfile profile, DateTimeOffset? now = null)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        return TryConsumeRateLimit(profile.Name, profile.MaxRequestsPerMinute, now);
+    }
+
+    /// <summary>
+    /// Enforces a 60-second sliding-window request limit per agent profile.
+    /// A limit of 0 disables rate limiting for that profile.
+    /// </summary>
+    public bool TryConsumeRateLimit(string profileName, int maxRequestsPerMinute, DateTimeOffset? now = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(profileName);
+
+        if (maxRequestsPerMinute == 0)
+        {
+            return true;
+        }
+
+        if (maxRequestsPerMinute < 0)
+        {
+            return false;
+        }
+
+        var timestamp = now ?? DateTimeOffset.UtcNow;
+        var windowStart = timestamp.AddMinutes(-1);
+
+        lock (_sync)
+        {
+            if (!_rateWindows.TryGetValue(profileName, out var queue))
+            {
+                queue = new Queue<DateTimeOffset>();
+                _rateWindows[profileName] = queue;
+            }
+
+            while (queue.Count > 0 && queue.Peek() <= windowStart)
+            {
+                queue.Dequeue();
+            }
+
+            if (queue.Count >= maxRequestsPerMinute)
+            {
+                return false;
+            }
+
+            queue.Enqueue(timestamp);
+            return true;
+        }
+    }
+}

@@ -1,0 +1,401 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Hasp — Blind Secret Broker</title>
+  <link rel="icon" type="image/svg+xml" href="/logo.svg" />
+  <link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Primary navigation">
+      <div class="sidebar-top">
+        <div class="brand">
+          <svg class="brand-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="2.5" y="7" width="19" height="10" rx="1.75" stroke="currentColor" stroke-width="1.75"/>
+            <path d="M7.5 7V17" stroke="currentColor" stroke-width="1.75"/>
+            <path d="M12.5 7V5a2.5 2.5 0 0 1 5 0v2M15 10v4" class="brand-mark-accent" stroke-width="2" stroke-linecap="square"/>
+          </svg>
+          <div class="brand-text">
+            <span class="brand-name">Hasp</span>
+            <span class="brand-sub" id="daemon-status">Connecting</span>
+          </div>
+        </div>
+
+        <nav class="nav-list" aria-label="Workspace sections">
+          <button type="button" class="nav-item is-active" data-view="secrets" aria-current="page">
+            <svg class="nav-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="5.5" cy="8" r="3" stroke="currentColor" stroke-width="1.4"/>
+              <path d="M8.5 8H14.5M12 8V10.5M14 8V10" stroke="currentColor" stroke-width="1.4" stroke-linecap="square"/>
+            </svg>
+            <span>Secrets</span>
+          </button>
+
+          <button type="button" class="nav-item" data-view="profiles">
+            <svg class="nav-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="2" y="2.5" width="12" height="11" rx="1.5" stroke="currentColor" stroke-width="1.4"/>
+              <path d="M5 6.5H11M5 9.5H9" stroke="currentColor" stroke-width="1.4" stroke-linecap="square"/>
+            </svg>
+            <span>Agent Profiles</span>
+          </button>
+
+          <button type="button" class="nav-item" data-view="audit">
+            <svg class="nav-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M2.5 4.5H13.5M2.5 8H10.5M2.5 11.5H12" stroke="currentColor" stroke-width="1.4" stroke-linecap="square"/>
+            </svg>
+            <span>Agentic Audit</span>
+          </button>
+
+          <button type="button" class="nav-item" data-view="export">
+            <svg class="nav-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 2.5V10M5.2 7.2L8 10L10.8 7.2M2.5 12.5H13.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="square"/>
+            </svg>
+            <span>Export &amp; Backup</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="sidebar-footer">
+        <div class="loopback-pill" title="Console bound to loopback interface">
+          <span class="status-dot is-ok" id="health-dot" aria-hidden="true"></span>
+          <span class="mono" id="bind-label">127.0.0.1</span>
+        </div>
+
+        <div class="footer-actions">
+          <button type="button" class="btn btn-ghost btn-sm" id="theme-toggle" aria-label="Toggle color theme">
+            <svg class="btn-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="8" cy="8" r="3.2" stroke="currentColor" stroke-width="1.4"/>
+              <path d="M8 1.5V3M8 13V14.5M1.5 8H3M13 8H14.5M3.4 3.4L4.5 4.5M11.5 11.5L12.6 12.6M12.6 3.4L11.5 4.5M4.5 11.5L3.4 12.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="square"/>
+            </svg>
+            <span id="theme-label">Dark</span>
+          </button>
+
+          <button type="button" class="btn btn-ghost btn-sm" id="lock-btn" title="Clear session token">
+            Lock
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="workspace" id="main-workspace">
+      <header class="workspace-header">
+        <div class="header-titles">
+          <h1 id="view-title">Secrets</h1>
+          <p class="header-meta" id="view-meta">Write-only handles. Values are never sent to the browser.</p>
+        </div>
+        <div class="header-actions" id="header-actions">
+          <button type="button" class="btn btn-primary" id="btn-add-secret">Add secret</button>
+        </div>
+      </header>
+
+      <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+      <!-- View 1: Secrets -->
+      <section id="view-secrets" class="view-section" aria-label="Secrets">
+        <div class="toolbar">
+          <div class="toolbar-group">
+            <label class="sr-only" for="secret-search">Filter secrets</label>
+            <input type="search" id="secret-search" class="input input-search" placeholder="Filter by handle, host, or description" autocomplete="off" />
+
+            <label class="sr-only" for="secret-scope-filter">Filter by scope</label>
+            <select id="secret-scope-filter" class="select">
+              <option value="">All scopes</option>
+            </select>
+          </div>
+          <div class="toolbar-group">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-secrets">Refresh</button>
+          </div>
+        </div>
+
+        <div class="surface-panel">
+          <div class="table-wrap">
+            <table class="data-table" id="secrets-table">
+              <thead>
+                <tr>
+                  <th scope="col">Handle</th>
+                  <th scope="col">Scopes</th>
+                  <th scope="col">Allowed hosts</th>
+                  <th scope="col">Raw read</th>
+                  <th scope="col" class="num">Rotations</th>
+                  <th scope="col">Updated</th>
+                  <th scope="col" class="col-actions">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="secrets-tbody">
+                <tr>
+                  <td colspan="7" class="table-empty">Loading secrets...</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 2: Agent Profiles -->
+      <section id="view-profiles" class="view-section hidden" aria-label="Agent Profiles">
+        <div id="token-reveal" class="token-banner hidden" role="region" aria-label="New profile token">
+          <div class="token-banner-head">
+            <div>
+              <strong>One-time agent token for <span class="mono" id="token-reveal-name"></span></strong>
+              <p class="muted-text">Copy this token now. Hasp only stores a SHA-256 hash and cannot display it again.</p>
+            </div>
+            <div class="token-banner-actions">
+              <button type="button" class="btn btn-primary btn-sm" id="btn-copy-token">Copy token</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="btn-dismiss-token">Dismiss</button>
+            </div>
+          </div>
+          <code class="token-code mono" id="token-reveal-value"></code>
+        </div>
+
+        <div class="toolbar">
+          <div class="toolbar-group">
+            <label class="sr-only" for="profile-search">Filter profiles</label>
+            <input type="search" id="profile-search" class="input input-search" placeholder="Filter by profile name or scope" autocomplete="off" />
+          </div>
+          <div class="toolbar-group">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-profiles">Refresh</button>
+          </div>
+        </div>
+
+        <div class="surface-panel">
+          <div class="table-wrap">
+            <table class="data-table" id="profiles-table">
+              <thead>
+                <tr>
+                  <th scope="col">Profile</th>
+                  <th scope="col">Scopes</th>
+                  <th scope="col">Permissions</th>
+                  <th scope="col" class="num">RPM limit</th>
+                  <th scope="col">Token prefix</th>
+                  <th scope="col">Status</th>
+                  <th scope="col" class="col-actions">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="profiles-tbody">
+                <tr>
+                  <td colspan="7" class="table-empty">Loading agent profiles...</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 3: Agentic Audit -->
+      <section id="view-audit" class="view-section hidden" aria-label="Agentic Audit">
+        <div class="integrity-strip" id="integrity-strip" role="status" aria-live="polite">
+          <div class="integrity-main">
+            <span class="status-dot" id="chain-dot" aria-hidden="true"></span>
+            <div class="integrity-copy">
+              <strong id="chain-status-title">Checking hash chain...</strong>
+              <span class="muted-text tabular" id="chain-status-detail">SHA-256 tamper-evident ledger</span>
+            </div>
+          </div>
+          <div class="integrity-actions">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-verify-chain">Re-verify</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-export-audit-json">Export JSON</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-export-audit-csv">Export CSV</button>
+          </div>
+        </div>
+
+        <div id="anomaly-bar" class="anomaly-bar hidden" aria-label="Anomaly alerts"></div>
+
+        <div class="surface-panel summary-panel hidden" id="audit-summary-panel">
+          <div class="panel-subhead">
+            <h2>Agent activity summary</h2>
+            <span class="muted-text tabular" id="summary-totals"></span>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table data-table-compact">
+              <thead>
+                <tr>
+                  <th scope="col">Agent</th>
+                  <th scope="col" class="num">Requests</th>
+                  <th scope="col" class="num">Allowed</th>
+                  <th scope="col" class="num">Denied</th>
+                  <th scope="col" class="num">Redactions</th>
+                  <th scope="col">Flags</th>
+                </tr>
+              </thead>
+              <tbody id="summary-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <form class="toolbar audit-filters" id="audit-filter-form">
+          <div class="toolbar-group">
+            <label class="sr-only" for="audit-filter-agent">Agent profile</label>
+            <input type="text" id="audit-filter-agent" class="input input-sm" placeholder="Agent (e.g. t3)" autocomplete="off" />
+
+            <label class="sr-only" for="audit-filter-secret">Secret handle</label>
+            <input type="text" id="audit-filter-secret" class="input input-sm" placeholder="Secret handle" autocomplete="off" />
+
+            <label class="sr-only" for="audit-filter-decision">Decision</label>
+            <select id="audit-filter-decision" class="select select-sm">
+              <option value="">All decisions</option>
+              <option value="Allow">Allow</option>
+              <option value="DenyScope">DenyScope</option>
+              <option value="DenyHost">DenyHost</option>
+              <option value="DenyPolicy">DenyPolicy</option>
+              <option value="DenyRateLimit">DenyRateLimit</option>
+              <option value="Error">Error</option>
+            </select>
+
+            <label class="sr-only" for="audit-filter-limit">Limit</label>
+            <select id="audit-filter-limit" class="select select-sm">
+              <option value="50">Last 50</option>
+              <option value="100" selected>Last 100</option>
+              <option value="250">Last 250</option>
+              <option value="500">Last 500</option>
+            </select>
+          </div>
+          <div class="toolbar-group">
+            <button type="submit" class="btn btn-secondary btn-sm">Apply</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-reset-audit">Reset</button>
+          </div>
+        </form>
+
+        <div class="surface-panel">
+          <div class="table-wrap">
+            <table class="data-table" id="audit-table">
+              <thead>
+                <tr>
+                  <th scope="col" class="num">Seq</th>
+                  <th scope="col">Timestamp (UTC)</th>
+                  <th scope="col">Agent</th>
+                  <th scope="col">Action</th>
+                  <th scope="col">Secret</th>
+                  <th scope="col">Target host</th>
+                  <th scope="col">Decision</th>
+                  <th scope="col" class="num">Redacted</th>
+                  <th scope="col" class="num">Latency</th>
+                  <th scope="col">Note</th>
+                </tr>
+              </thead>
+              <tbody id="audit-tbody">
+                <tr>
+                  <td colspan="10" class="table-empty">Loading audit ledger...</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 4: Export & Backup -->
+      <section id="view-export" class="view-section hidden" aria-label="Export and Backup">
+        <div class="split-grid">
+          <div class="surface-panel panel-padded">
+            <h2>Export vault</h2>
+            <p class="panel-desc">Download a passphrase-encrypted portable bundle or a safe metadata inventory without secret values.</p>
+
+            <form id="export-form" class="form-stack">
+              <fieldset class="field-group">
+                <legend class="field-label">Format</legend>
+                <div class="radio-row">
+                  <label class="radio-option">
+                    <input type="radio" name="exportFormat" value="enc" checked />
+                    <span>Encrypted backup (<span class="mono">.hasp.enc</span>)</span>
+                  </label>
+                  <label class="radio-option">
+                    <input type="radio" name="exportFormat" value="metadata" />
+                    <span>Safe metadata JSON (zero values)</span>
+                  </label>
+                </div>
+              </fieldset>
+
+              <div class="field-group">
+                <label class="field-label" for="export-scope">Scope filter (optional)</label>
+                <input type="text" id="export-scope" class="input" placeholder="Leave blank for all scopes" autocomplete="off" />
+              </div>
+
+              <div id="export-passphrase-fields" class="form-stack">
+                <div class="field-group">
+                  <label class="field-label" for="export-passphrase">Backup passphrase</label>
+                  <input type="password" id="export-passphrase" class="input" placeholder="Minimum 12 characters recommended" autocomplete="new-password" />
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="export-passphrase-confirm">Confirm passphrase</label>
+                  <input type="password" id="export-passphrase-confirm" class="input" placeholder="Re-enter passphrase" autocomplete="new-password" />
+                </div>
+              </div>
+
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary" id="btn-run-export">Download encrypted backup</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="surface-panel panel-padded">
+            <h2>Import encrypted backup</h2>
+            <p class="panel-desc">Restore secrets from a <span class="mono">.hasp.enc</span> file encrypted with PBKDF2-SHA512 and AES-256-GCM.</p>
+
+            <form id="import-form" class="form-stack">
+              <div class="field-group">
+                <label class="field-label" for="import-file">Backup file (.hasp.enc)</label>
+                <input type="file" id="import-file" class="input input-file" accept=".enc,.hasp.enc,application/octet-stream" />
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="import-passphrase">Backup passphrase</label>
+                <input type="password" id="import-passphrase" class="input" placeholder="Passphrase used when exporting" autocomplete="off" />
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="import-conflict">If a handle already exists</label>
+                <select id="import-conflict" class="select">
+                  <option value="skip">Skip existing secret</option>
+                  <option value="overwrite">Overwrite existing secret</option>
+                </select>
+              </div>
+
+              <div class="form-actions">
+                <button type="submit" class="btn btn-secondary" id="btn-run-import">Import backup</button>
+              </div>
+
+              <div id="import-result" class="inline-result hidden" role="status" aria-live="polite"></div>
+            </form>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Slide-over Drawer -->
+  <div id="drawer-backdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+  <aside id="drawer" class="drawer hidden" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+    <div class="drawer-header">
+      <h2 id="drawer-title">Drawer</h2>
+      <button type="button" class="btn btn-ghost btn-sm" id="drawer-close" aria-label="Close panel">Close</button>
+    </div>
+    <div id="drawer-body" class="drawer-body"></div>
+  </aside>
+
+  <!-- Admin Token Auth Gate -->
+  <div id="auth-gate" class="auth-gate hidden" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <svg class="brand-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <rect x="2.5" y="7" width="19" height="10" rx="1.75" stroke="currentColor" stroke-width="1.75"/>
+          <path d="M7.5 7V17" stroke="currentColor" stroke-width="1.75"/>
+          <path d="M12.5 7V5a2.5 2.5 0 0 1 5 0v2M15 10v4" class="brand-mark-accent" stroke-width="2" stroke-linecap="square"/>
+        </svg>
+        <span class="brand-name">Hasp</span>
+      </div>
+      <h2 id="auth-title">Unlock admin console</h2>
+      <p class="panel-desc">Enter the admin session token printed by <span class="mono">haspd</span>. The token stays in this tab session only.</p>
+      <form id="auth-form" class="form-stack">
+        <div class="field-group">
+          <label class="field-label" for="auth-token-input">Admin session token</label>
+          <input type="password" id="auth-token-input" class="input mono" placeholder="hsp_admin_..." autocomplete="off" required />
+        </div>
+        <p id="auth-error" class="form-error hidden" role="alert"></p>
+        <button type="submit" class="btn btn-primary btn-full" id="auth-submit">Unlock console</button>
+      </form>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,1245 @@
+(() => {
+  "use strict";
+
+  const SESSION_TOKEN_KEY = "hasp_admin_token";
+  const THEME_STORAGE_KEY = "hasp_theme";
+
+  const state = {
+    view: "secrets",
+    token: sessionStorage.getItem(SESSION_TOKEN_KEY) || "",
+    secrets: [],
+    profiles: [],
+    auditEvents: [],
+    auditVerify: null,
+    auditSummary: null,
+    lastFocused: null,
+  };
+
+  const els = {
+    daemonStatus: document.getElementById("daemon-status"),
+    healthDot: document.getElementById("health-dot"),
+    bindLabel: document.getElementById("bind-label"),
+    viewTitle: document.getElementById("view-title"),
+    viewMeta: document.getElementById("view-meta"),
+    headerActions: document.getElementById("header-actions"),
+    toast: document.getElementById("toast"),
+    navItems: Array.from(document.querySelectorAll(".nav-item")),
+    views: {
+      secrets: document.getElementById("view-secrets"),
+      profiles: document.getElementById("view-profiles"),
+      audit: document.getElementById("view-audit"),
+      export: document.getElementById("view-export"),
+    },
+    secretSearch: document.getElementById("secret-search"),
+    secretScopeFilter: document.getElementById("secret-scope-filter"),
+    secretsTbody: document.getElementById("secrets-tbody"),
+    profileSearch: document.getElementById("profile-search"),
+    profilesTbody: document.getElementById("profiles-tbody"),
+    tokenReveal: document.getElementById("token-reveal"),
+    tokenRevealName: document.getElementById("token-reveal-name"),
+    tokenRevealValue: document.getElementById("token-reveal-value"),
+    integrityStrip: document.getElementById("integrity-strip"),
+    chainDot: document.getElementById("chain-dot"),
+    chainStatusTitle: document.getElementById("chain-status-title"),
+    chainStatusDetail: document.getElementById("chain-status-detail"),
+    anomalyBar: document.getElementById("anomaly-bar"),
+    auditSummaryPanel: document.getElementById("audit-summary-panel"),
+    summaryTotals: document.getElementById("summary-totals"),
+    summaryTbody: document.getElementById("summary-tbody"),
+    auditFilterForm: document.getElementById("audit-filter-form"),
+    auditFilterAgent: document.getElementById("audit-filter-agent"),
+    auditFilterSecret: document.getElementById("audit-filter-secret"),
+    auditFilterDecision: document.getElementById("audit-filter-decision"),
+    auditFilterLimit: document.getElementById("audit-filter-limit"),
+    auditTbody: document.getElementById("audit-tbody"),
+    exportForm: document.getElementById("export-form"),
+    exportScope: document.getElementById("export-scope"),
+    exportPassphraseFields: document.getElementById("export-passphrase-fields"),
+    exportPassphrase: document.getElementById("export-passphrase"),
+    exportPassphraseConfirm: document.getElementById("export-passphrase-confirm"),
+    btnRunExport: document.getElementById("btn-run-export"),
+    importForm: document.getElementById("import-form"),
+    importFile: document.getElementById("import-file"),
+    importPassphrase: document.getElementById("import-passphrase"),
+    importConflict: document.getElementById("import-conflict"),
+    importResult: document.getElementById("import-result"),
+    drawerBackdrop: document.getElementById("drawer-backdrop"),
+    drawer: document.getElementById("drawer"),
+    drawerTitle: document.getElementById("drawer-title"),
+    drawerBody: document.getElementById("drawer-body"),
+    drawerClose: document.getElementById("drawer-close"),
+    authGate: document.getElementById("auth-gate"),
+    authForm: document.getElementById("auth-form"),
+    authTokenInput: document.getElementById("auth-token-input"),
+    authError: document.getElementById("auth-error"),
+    themeToggle: document.getElementById("theme-toggle"),
+    themeLabel: document.getElementById("theme-label"),
+    lockBtn: document.getElementById("lock-btn"),
+  };
+
+  let toastTimer = null;
+
+  function showToast(message, type) {
+    els.toast.textContent = message;
+    els.toast.className = "toast";
+    if (type === "ok") els.toast.classList.add("is-ok");
+    if (type === "err") els.toast.classList.add("is-err");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      els.toast.classList.add("hidden");
+    }, 4500);
+  }
+
+  function applyTheme(theme) {
+    const normalized = theme === "dark" ? "dark" : "light";
+    document.documentElement.setAttribute("data-theme", normalized);
+    localStorage.setItem(THEME_STORAGE_KEY, normalized);
+    els.themeLabel.textContent = normalized === "dark" ? "Light" : "Dark";
+  }
+
+  function initTheme() {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved) {
+      applyTheme(saved);
+    } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) {
+      applyTheme("dark");
+    } else {
+      applyTheme("light");
+    }
+  }
+
+  function showAuthGate(message) {
+    els.authGate.classList.remove("hidden");
+    if (message) {
+      els.authError.textContent = message;
+      els.authError.classList.remove("hidden");
+    } else {
+      els.authError.classList.add("hidden");
+    }
+    els.authTokenInput.focus();
+  }
+
+  function hideAuthGate() {
+    els.authGate.classList.add("hidden");
+    els.authError.classList.add("hidden");
+  }
+
+  async function apiFetch(path, options) {
+    const opts = options || {};
+    const headers = Object.assign(
+      {
+        "X-Hasp-Request": "1",
+      },
+      opts.headers || {}
+    );
+    if (state.token) {
+      headers["Authorization"] = "Bearer " + state.token;
+    }
+    if (opts.json !== undefined) {
+      headers["Content-Type"] = "application/json";
+    }
+
+    const response = await fetch(path, {
+      method: opts.method || "GET",
+      headers,
+      body: opts.json !== undefined ? JSON.stringify(opts.json) : opts.body,
+      credentials: "same-origin",
+    });
+
+    if (response.status === 401 || response.status === 403) {
+      if (path !== "/api/health") {
+        showAuthGate("Admin session token missing or invalid.");
+      }
+      const errBody = await safeReadJson(response);
+      throw new Error((errBody && errBody.error) || "Unauthorized");
+    }
+
+    if (!response.ok) {
+      const errBody = await safeReadJson(response);
+      throw new Error((errBody && errBody.error) || "Request failed (" + response.status + ")");
+    }
+
+    if (opts.rawResponse) {
+      return response;
+    }
+    if (response.status === 204) {
+      return null;
+    }
+    return response.json();
+  }
+
+  async function safeReadJson(res) {
+    try {
+      return await res.json();
+    } catch {
+      return null;
+    }
+  }
+
+  function formatUtc(iso) {
+    if (!iso) return "-";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    return d.toISOString().replace("T", " ").slice(0, 19);
+  }
+
+  function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function makeChipList(items, mono) {
+    const wrap = el("div", "chip-list");
+    if (!items || items.length === 0) {
+      wrap.appendChild(el("span", "muted-text", "None"));
+      return wrap;
+    }
+    for (const item of items) {
+      wrap.appendChild(el("span", mono ? "chip chip-mono" : "chip", item));
+    }
+    return wrap;
+  }
+
+  function openDrawer(title, buildContent) {
+    state.lastFocused = document.activeElement;
+    els.drawerTitle.textContent = title;
+    els.drawerBody.textContent = "";
+    buildContent(els.drawerBody);
+    els.drawerBackdrop.classList.remove("hidden");
+    els.drawer.classList.remove("hidden");
+    const firstInput = els.drawerBody.querySelector("input, select, textarea, button");
+    if (firstInput) firstInput.focus();
+  }
+
+  function closeDrawer() {
+    els.drawerBackdrop.classList.add("hidden");
+    els.drawer.classList.add("hidden");
+    els.drawerBody.textContent = "";
+    if (state.lastFocused && typeof state.lastFocused.focus === "function") {
+      state.lastFocused.focus();
+    }
+  }
+
+  function switchView(viewName) {
+    state.view = viewName;
+    for (const item of els.navItems) {
+      const active = item.dataset.view === viewName;
+      item.classList.toggle("is-active", active);
+      if (active) {
+        item.setAttribute("aria-current", "page");
+      } else {
+        item.removeAttribute("aria-current");
+      }
+    }
+
+    for (const key of Object.keys(els.views)) {
+      els.views[key].classList.toggle("hidden", key !== viewName);
+    }
+
+    renderHeader();
+
+    if (viewName === "secrets") loadSecrets();
+    if (viewName === "profiles") loadProfiles();
+    if (viewName === "audit") loadAuditAll();
+  }
+
+  function renderHeader() {
+    els.headerActions.textContent = "";
+    if (state.view === "secrets") {
+      els.viewTitle.textContent = "Secrets";
+      const count = state.secrets.length;
+      els.viewMeta.textContent = count + " secret" + (count === 1 ? "" : "s") + " · write-only values";
+      const btn = el("button", "btn btn-primary", "Add secret");
+      btn.type = "button";
+      btn.addEventListener("click", openAddSecretDrawer);
+      els.headerActions.appendChild(btn);
+    } else if (state.view === "profiles") {
+      els.viewTitle.textContent = "Agent Profiles";
+      const active = state.profiles.filter((p) => !p.revoked).length;
+      els.viewMeta.textContent = active + " active of " + state.profiles.length + " configured profiles";
+      const btn = el("button", "btn btn-primary", "Create profile");
+      btn.type = "button";
+      btn.addEventListener("click", openAddProfileDrawer);
+      els.headerActions.appendChild(btn);
+    } else if (state.view === "audit") {
+      els.viewTitle.textContent = "Agentic Audit";
+      els.viewMeta.textContent = "Tamper-evident SHA-256 ledger of broker calls, host checks, and redactions";
+    } else if (state.view === "export") {
+      els.viewTitle.textContent = "Export & Backup";
+      els.viewMeta.textContent = "Portable PBKDF2-SHA512 + AES-256-GCM bundles and safe metadata inventory";
+    }
+  }
+
+  async function loadHealth() {
+    try {
+      const data = await apiFetch("/api/health");
+      els.daemonStatus.textContent = "v" + (data.version || "0.1.0") + " · " + (data.status || "ok");
+      els.healthDot.className = "status-dot is-ok";
+      if (data.bindAddress) {
+        els.bindLabel.textContent = data.bindAddress;
+      }
+    } catch (err) {
+      if (err && err.message === "Unauthorized") {
+        els.daemonStatus.textContent = "Locked";
+        els.healthDot.className = "status-dot is-warn";
+      } else {
+        els.daemonStatus.textContent = "Offline";
+        els.healthDot.className = "status-dot is-err";
+      }
+    }
+  }
+
+  /* ================= Secrets ================= */
+
+  async function loadSecrets() {
+    try {
+      const data = await apiFetch("/api/secrets");
+      state.secrets = Array.isArray(data) ? data : (data.secrets || []);
+      populateScopeFilter();
+      renderSecrets();
+      if (state.view === "secrets") renderHeader();
+    } catch (err) {
+      if (err.message !== "Unauthorized") {
+        showToast("Failed to load secrets: " + err.message, "err");
+      }
+    }
+  }
+
+  function populateScopeFilter() {
+    const scopes = new Set();
+    for (const s of state.secrets) {
+      for (const sc of s.scopes || []) scopes.add(sc);
+    }
+    const prev = els.secretScopeFilter.value;
+    els.secretScopeFilter.textContent = "";
+    const allOpt = el("option", "", "All scopes");
+    allOpt.value = "";
+    els.secretScopeFilter.appendChild(allOpt);
+    for (const sc of Array.from(scopes).sort()) {
+      const opt = el("option", "", sc);
+      opt.value = sc;
+      els.secretScopeFilter.appendChild(opt);
+    }
+    els.secretScopeFilter.value = scopes.has(prev) ? prev : "";
+  }
+
+  function renderSecrets() {
+    const q = (els.secretSearch.value || "").trim().toLowerCase();
+    const scope = els.secretScopeFilter.value;
+
+    const filtered = state.secrets.filter((s) => {
+      if (scope && !(s.scopes || []).includes(scope)) return false;
+      if (!q) return true;
+      const hay = [
+        s.name || "",
+        s.description || "",
+        (s.allowedHosts || []).join(" "),
+        (s.scopes || []).join(" "),
+      ].join(" ").toLowerCase();
+      return hay.includes(q);
+    });
+
+    els.secretsTbody.textContent = "";
+    if (filtered.length === 0) {
+      const tr = el("tr");
+      const td = el("td", "table-empty", state.secrets.length === 0
+        ? "No secrets stored yet. Add your first secret handle."
+        : "No secrets match the active filter.");
+      td.colSpan = 7;
+      tr.appendChild(td);
+      els.secretsTbody.appendChild(tr);
+      return;
+    }
+
+    for (const s of filtered) {
+      const tr = el("tr");
+
+      const handleTd = el("td");
+      const stack = el("div", "cell-stack");
+      stack.appendChild(el("span", "mono", s.name));
+      if (s.description) {
+        stack.appendChild(el("span", "cell-sub", s.description));
+      }
+      handleTd.appendChild(stack);
+      tr.appendChild(handleTd);
+
+      const scopesTd = el("td");
+      scopesTd.appendChild(makeChipList(s.scopes, false));
+      tr.appendChild(scopesTd);
+
+      const hostsTd = el("td");
+      hostsTd.appendChild(makeChipList(s.allowedHosts, true));
+      tr.appendChild(hostsTd);
+
+      const rawTd = el("td");
+      rawTd.appendChild(el(
+        "span",
+        s.allowRawRead ? "badge badge-redact" : "badge badge-neutral",
+        s.allowRawRead ? "Allowed" : "Blocked"
+      ));
+      tr.appendChild(rawTd);
+
+      tr.appendChild(el("td", "num", s.rotationCount ?? 0));
+      tr.appendChild(el("td", "tabular muted-text", formatUtc(s.updatedAt || s.createdAt)));
+
+      const actTd = el("td", "col-actions");
+      const actions = el("div", "row-actions");
+
+      const rotateBtn = el("button", "btn btn-ghost btn-sm", "Rotate");
+      rotateBtn.type = "button";
+      rotateBtn.addEventListener("click", () => openRotateSecretDrawer(s));
+
+      const delBtn = el("button", "btn btn-danger-ghost btn-sm", "Delete");
+      delBtn.type = "button";
+      delBtn.addEventListener("click", () => openDeleteSecretDrawer(s));
+
+      actions.appendChild(rotateBtn);
+      actions.appendChild(delBtn);
+      actTd.appendChild(actions);
+      tr.appendChild(actTd);
+
+      els.secretsTbody.appendChild(tr);
+    }
+  }
+
+  function makeField(labelText, inputEl, hintText) {
+    const group = el("div", "field-group");
+    const label = el("label", "field-label", labelText);
+    if (inputEl.id) label.htmlFor = inputEl.id;
+    group.appendChild(label);
+    group.appendChild(inputEl);
+    if (hintText) {
+      group.appendChild(el("span", "field-hint", hintText));
+    }
+    return group;
+  }
+
+  function parseCsvList(value) {
+    return (value || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  function openAddSecretDrawer() {
+    openDrawer("Add secret", (container) => {
+      const form = el("form", "form-stack");
+
+      const notice = el("div", "notice-box", "Secret values are encrypted immediately with AES-256-GCM and never returned to the web UI.");
+      form.appendChild(notice);
+
+      const nameInput = el("input", "input mono");
+      nameInput.id = "new-secret-name";
+      nameInput.required = true;
+      nameInput.placeholder = "github_token";
+      nameInput.autocomplete = "off";
+      form.appendChild(makeField("Secret handle", nameInput, "Letters, digits, hyphens, or underscores."));
+
+      const valInput = el("input", "input mono");
+      valInput.id = "new-secret-value";
+      valInput.type = "password";
+      valInput.required = true;
+      valInput.autocomplete = "new-password";
+      valInput.placeholder = "Paste secret value";
+      form.appendChild(makeField("Secret value", valInput));
+
+      const scopesInput = el("input", "input");
+      scopesInput.id = "new-secret-scopes";
+      scopesInput.value = "shared";
+      scopesInput.placeholder = "shared, t3";
+      form.appendChild(makeField("Scopes (comma-separated)", scopesInput));
+
+      const hostsInput = el("input", "input mono");
+      hostsInput.id = "new-secret-hosts";
+      hostsInput.placeholder = "api.github.com, *.example.internal";
+      form.appendChild(makeField("Allowed hosts for HTTP injection", hostsInput, "Empty blocks hasp_http injection for this secret."));
+
+      const envInput = el("input", "input mono");
+      envInput.id = "new-secret-env";
+      envInput.placeholder = "GITHUB_TOKEN";
+      form.appendChild(makeField("Env var name (optional)", envInput));
+
+      const descInput = el("input", "input");
+      descInput.id = "new-secret-desc";
+      descInput.placeholder = "Short purpose note";
+      form.appendChild(makeField("Description (optional)", descInput));
+
+      const rawLabel = el("label", "checkbox-option");
+      const rawCb = document.createElement("input");
+      rawCb.type = "checkbox";
+      rawCb.id = "new-secret-raw";
+      rawLabel.appendChild(rawCb);
+      rawLabel.appendChild(el("span", "", "Allow raw read via hasp_get (requires profile opt-in too)"));
+      form.appendChild(rawLabel);
+
+      const errBox = el("p", "form-error hidden");
+      form.appendChild(errBox);
+
+      const actions = el("div", "form-actions");
+      const cancelBtn = el("button", "btn btn-ghost", "Cancel");
+      cancelBtn.type = "button";
+      cancelBtn.addEventListener("click", closeDrawer);
+      const submitBtn = el("button", "btn btn-primary", "Store secret");
+      submitBtn.type = "submit";
+      actions.appendChild(cancelBtn);
+      actions.appendChild(submitBtn);
+      form.appendChild(actions);
+
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        errBox.classList.add("hidden");
+        submitBtn.disabled = true;
+        try {
+          await apiFetch("/api/secrets", {
+            method: "POST",
+            json: {
+              name: nameInput.value.trim(),
+              value: valInput.value,
+              description: descInput.value.trim(),
+              scopes: parseCsvList(scopesInput.value),
+              allowedHosts: parseCsvList(hostsInput.value),
+              envVarName: envInput.value.trim() || null,
+              allowRawRead: rawCb.checked,
+            },
+          });
+          closeDrawer();
+          showToast("Stored secret handle " + nameInput.value.trim() + ".", "ok");
+          await loadSecrets();
+        } catch (err) {
+          errBox.textContent = err.message;
+          errBox.classList.remove("hidden");
+        } finally {
+          submitBtn.disabled = false;
+        }
+      });
+
+      container.appendChild(form);
+    });
+  }
+
+  function openRotateSecretDrawer(secret) {
+    openDrawer("Rotate secret", (container) => {
+      const form = el("form", "form-stack");
+      form.appendChild(el(
+        "div",
+        "notice-box",
+        "Rotating " + secret.name + " replaces the encrypted value atomically and increments rotation count from " + (secret.rotationCount ?? 0) + "."
+      ));
+
+      const valInput = el("input", "input mono");
+      valInput.id = "rotate-secret-value";
+      valInput.type = "password";
+      valInput.required = true;
+      valInput.autocomplete = "new-password";
+      valInput.placeholder = "New secret value";
+      form.appendChild(makeField("New value for " + secret.name, valInput));
+
+      const errBox = el("p", "form-error hidden");
+      form.appendChild(errBox);
+
+      const actions = el("div", "form-actions");
+      const cancelBtn = el("button", "btn btn-ghost", "Cancel");
+      cancelBtn.type = "button";
+      cancelBtn.addEventListener("click", closeDrawer);
+      const submitBtn = el("button", "btn btn-primary", "Rotate value");
+      submitBtn.type = "submit";
+      actions.appendChild(cancelBtn);
+      actions.appendChild(submitBtn);
+      form.appendChild(actions);
+
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        errBox.classList.add("hidden");
+        submitBtn.disabled = true;
+        try {
+          await apiFetch("/api/secrets/" + encodeURIComponent(secret.name) + "/rotate", {
+            method: "POST",
+            json: { value: valInput.value },
+          });
+          closeDrawer();
+          showToast("Rotated secret " + secret.name + ".", "ok");
+          await loadSecrets();
+        } catch (err) {
+          errBox.textContent = err.message;
+          errBox.classList.remove("hidden");
+        } finally {
+          submitBtn.disabled = false;
+        }
+      });
+
+      container.appendChild(form);
+    });
+  }
+
+  function openDeleteSecretDrawer(secret) {
+    openDrawer("Delete secret", (container) => {
+      const box = el("div", "form-stack");
+      box.appendChild(el(
+        "div",
+        "notice-box",
+        "Remove handle " + secret.name + " permanently from vault.enc. Agents referencing this handle will fail until it is recreated."
+      ));
+
+      const errBox = el("p", "form-error hidden");
+      box.appendChild(errBox);
+
+      const actions = el("div", "form-actions");
+      const cancelBtn = el("button", "btn btn-ghost", "Cancel");
+      cancelBtn.type = "button";
+      cancelBtn.addEventListener("click", closeDrawer);
+      const delBtn = el("button", "btn btn-primary", "Delete " + secret.name);
+      delBtn.type = "button";
+      delBtn.addEventListener("click", async () => {
+        delBtn.disabled = true;
+        try {
+          await apiFetch("/api/secrets/" + encodeURIComponent(secret.name), { method: "DELETE" });
+          closeDrawer();
+          showToast("Deleted secret " + secret.name + ".", "ok");
+          await loadSecrets();
+        } catch (err) {
+          errBox.textContent = err.message;
+          errBox.classList.remove("hidden");
+          delBtn.disabled = false;
+        }
+      });
+
+      actions.appendChild(cancelBtn);
+      actions.appendChild(delBtn);
+      box.appendChild(actions);
+      container.appendChild(box);
+    });
+  }
+
+  /* ================= Agent Profiles ================= */
+
+  async function loadProfiles() {
+    try {
+      const data = await apiFetch("/api/profiles");
+      state.profiles = Array.isArray(data) ? data : (data.profiles || []);
+      renderProfiles();
+      if (state.view === "profiles") renderHeader();
+    } catch (err) {
+      if (err.message !== "Unauthorized") {
+        showToast("Failed to load profiles: " + err.message, "err");
+      }
+    }
+  }
+
+  function renderProfiles() {
+    const q = (els.profileSearch.value || "").trim().toLowerCase();
+    const filtered = state.profiles.filter((p) => {
+      if (!q) return true;
+      const hay = [p.name || "", (p.scopes || []).join(" "), p.tokenPrefix || ""].join(" ").toLowerCase();
+      return hay.includes(q);
+    });
+
+    els.profilesTbody.textContent = "";
+    if (filtered.length === 0) {
+      const tr = el("tr");
+      const td = el("td", "table-empty", state.profiles.length === 0
+        ? "No agent profiles configured yet."
+        : "No profiles match the active filter.");
+      td.colSpan = 7;
+      tr.appendChild(td);
+      els.profilesTbody.appendChild(tr);
+      return;
+    }
+
+    for (const p of filtered) {
+      const tr = el("tr");
+
+      const nameTd = el("td");
+      nameTd.appendChild(el("span", "mono", p.name));
+      tr.appendChild(nameTd);
+
+      const scopesTd = el("td");
+      scopesTd.appendChild(makeChipList(p.scopes, false));
+      tr.appendChild(scopesTd);
+
+      const permTd = el("td");
+      const perms = el("div", "chip-list");
+      if (p.allowHttp) perms.appendChild(el("span", "badge badge-allow", "HTTP"));
+      if (p.allowExec) perms.appendChild(el("span", "badge badge-neutral", "Exec"));
+      if (p.allowRawRead) perms.appendChild(el("span", "badge badge-redact", "Raw"));
+      if (!p.allowHttp && !p.allowExec && !p.allowRawRead) {
+        perms.appendChild(el("span", "muted-text", "List only"));
+      }
+      permTd.appendChild(perms);
+      tr.appendChild(permTd);
+
+      tr.appendChild(el("td", "num", (p.maxRequestsPerMinute ?? 60) + " / min"));
+      tr.appendChild(el("td", "mono muted-text", p.tokenPrefix ? p.tokenPrefix + "..." : "-"));
+
+      const statusTd = el("td");
+      statusTd.appendChild(el(
+        "span",
+        p.revoked ? "badge badge-deny" : "badge badge-allow",
+        p.revoked ? "Revoked" : "Active"
+      ));
+      tr.appendChild(statusTd);
+
+      const actTd = el("td", "col-actions");
+      if (!p.revoked) {
+        const revBtn = el("button", "btn btn-danger-ghost btn-sm", "Revoke");
+        revBtn.type = "button";
+        revBtn.addEventListener("click", () => openRevokeProfileDrawer(p));
+        actTd.appendChild(revBtn);
+      } else {
+        actTd.appendChild(el("span", "muted-text", "Revoked"));
+      }
+      tr.appendChild(actTd);
+
+      els.profilesTbody.appendChild(tr);
+    }
+  }
+
+  function openAddProfileDrawer() {
+    openDrawer("Create agent profile", (container) => {
+      const form = el("form", "form-stack");
+
+      const nameInput = el("input", "input mono");
+      nameInput.id = "new-profile-name";
+      nameInput.required = true;
+      nameInput.placeholder = "t3";
+      nameInput.autocomplete = "off";
+      form.appendChild(makeField("Profile name", nameInput, "Use the agent harness identifier (t3, hermes, claude, codex)."));
+
+      const scopesInput = el("input", "input");
+      scopesInput.id = "new-profile-scopes";
+      scopesInput.required = true;
+      scopesInput.value = "shared";
+      scopesInput.placeholder = "shared, t3";
+      form.appendChild(makeField("Assigned scopes", scopesInput));
+
+      const rpmInput = el("input", "input tabular");
+      rpmInput.id = "new-profile-rpm";
+      rpmInput.type = "number";
+      rpmInput.min = "1";
+      rpmInput.max = "10000";
+      rpmInput.value = "60";
+      form.appendChild(makeField("Rate limit (requests per minute)", rpmInput));
+
+      const permGroup = el("div", "checkbox-group");
+      const httpCb = makeCheckbox("new-profile-http", "Allow HTTP injection (hasp_http)", true);
+      const execCb = makeCheckbox("new-profile-exec", "Allow subprocess env injection (hasp_exec)", false);
+      const rawCb = makeCheckbox("new-profile-raw", "Allow raw secret read (hasp_get)", false);
+      permGroup.appendChild(httpCb.label);
+      permGroup.appendChild(execCb.label);
+      permGroup.appendChild(rawCb.label);
+      form.appendChild(permGroup);
+
+      const errBox = el("p", "form-error hidden");
+      form.appendChild(errBox);
+
+      const actions = el("div", "form-actions");
+      const cancelBtn = el("button", "btn btn-ghost", "Cancel");
+      cancelBtn.type = "button";
+      cancelBtn.addEventListener("click", closeDrawer);
+      const submitBtn = el("button", "btn btn-primary", "Create & issue token");
+      submitBtn.type = "submit";
+      actions.appendChild(cancelBtn);
+      actions.appendChild(submitBtn);
+      form.appendChild(actions);
+
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        errBox.classList.add("hidden");
+        submitBtn.disabled = true;
+        try {
+          const result = await apiFetch("/api/profiles", {
+            method: "POST",
+            json: {
+              name: nameInput.value.trim(),
+              scopes: parseCsvList(scopesInput.value),
+              allowHttp: httpCb.input.checked,
+              allowExec: execCb.input.checked,
+              allowRawRead: rawCb.input.checked,
+              maxRequestsPerMinute: Number.parseInt(rpmInput.value, 10) || 60,
+            },
+          });
+          closeDrawer();
+          if (result && result.token) {
+            els.tokenRevealName.textContent = nameInput.value.trim();
+            els.tokenRevealValue.textContent = result.token;
+            els.tokenReveal.classList.remove("hidden");
+          }
+          showToast("Created profile " + nameInput.value.trim() + ".", "ok");
+          await loadProfiles();
+        } catch (err) {
+          errBox.textContent = err.message;
+          errBox.classList.remove("hidden");
+        } finally {
+          submitBtn.disabled = false;
+        }
+      });
+
+      container.appendChild(form);
+    });
+  }
+
+  function makeCheckbox(id, text, checked) {
+    const label = el("label", "checkbox-option");
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.id = id;
+    input.checked = Boolean(checked);
+    label.appendChild(input);
+    label.appendChild(el("span", "", text));
+    return { label, input };
+  }
+
+  function openRevokeProfileDrawer(profile) {
+    openDrawer("Revoke profile", (container) => {
+      const box = el("div", "form-stack");
+      box.appendChild(el(
+        "div",
+        "notice-box",
+        "Revoking " + profile.name + " immediately invalidates its HASP_TOKEN. Active agent calls will be rejected."
+      ));
+      const errBox = el("p", "form-error hidden");
+      box.appendChild(errBox);
+
+      const actions = el("div", "form-actions");
+      const cancelBtn = el("button", "btn btn-ghost", "Cancel");
+      cancelBtn.type = "button";
+      cancelBtn.addEventListener("click", closeDrawer);
+      const revBtn = el("button", "btn btn-primary", "Revoke " + profile.name);
+      revBtn.type = "button";
+      revBtn.addEventListener("click", async () => {
+        revBtn.disabled = true;
+        try {
+          await apiFetch("/api/profiles/" + encodeURIComponent(profile.name) + "/revoke", { method: "POST" });
+          closeDrawer();
+          showToast("Revoked profile " + profile.name + ".", "ok");
+          await loadProfiles();
+        } catch (err) {
+          errBox.textContent = err.message;
+          errBox.classList.remove("hidden");
+          revBtn.disabled = false;
+        }
+      });
+      actions.appendChild(cancelBtn);
+      actions.appendChild(revBtn);
+      box.appendChild(actions);
+      container.appendChild(box);
+    });
+  }
+
+  /* ================= Agentic Audit ================= */
+
+  async function loadAuditAll() {
+    await Promise.all([loadAuditVerify(), loadAuditSummary(), loadAuditEvents()]);
+  }
+
+  async function loadAuditVerify() {
+    try {
+      const data = await apiFetch("/api/audit/verify");
+      state.auditVerify = data;
+      renderChainBanner(data);
+    } catch (err) {
+      if (err.message !== "Unauthorized") {
+        showToast("Chain verification failed: " + err.message, "err");
+      }
+    }
+  }
+
+  function renderChainBanner(result) {
+    els.integrityStrip.classList.remove("is-verified", "is-tampered");
+    const isValid = Boolean(result && (result.isValid ?? result.valid));
+    if (isValid) {
+      els.integrityStrip.classList.add("is-verified");
+      els.chainDot.className = "status-dot is-ok";
+      els.chainStatusTitle.textContent = "Hash chain verified";
+      const total = result.totalEvents ?? result.checkedEvents ?? 0;
+      els.chainStatusDetail.textContent = total + " event" + (total === 1 ? "" : "s") + " intact · SHA-256 chain continuous";
+    } else {
+      els.integrityStrip.classList.add("is-tampered");
+      els.chainDot.className = "status-dot is-err";
+      const brokenSeq = result && (result.firstBrokenSeq ?? result.brokenAtSeq ?? result.firstInvalidSeq);
+      els.chainStatusTitle.textContent = brokenSeq
+        ? "Tampering detected at sequence #" + brokenSeq
+        : "Audit chain integrity failed";
+      els.chainStatusDetail.textContent = (result && (result.errorMessage || result.reason || result.error)) || "Recomputed hash does not match ledger entry.";
+    }
+  }
+
+  async function loadAuditSummary() {
+    try {
+      const data = await apiFetch("/api/audit/summary");
+      state.auditSummary = data;
+      renderAuditSummary(data);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  function renderAuditSummary(summary) {
+    els.anomalyBar.textContent = "";
+    const anomalies = (summary && summary.anomalies) || [];
+    if (anomalies.length > 0) {
+      els.anomalyBar.classList.remove("hidden");
+      for (const a of anomalies) {
+        const text = typeof a === "string"
+          ? a
+          : ((a.agentProfile ? a.agentProfile + ": " : "") + (a.description || a.code || a.message || JSON.stringify(a)));
+        const critical = /exfil|tamper|host|burst/i.test(text);
+        els.anomalyBar.appendChild(el("span", critical ? "anomaly-chip is-critical" : "anomaly-chip", text));
+      }
+    } else {
+      els.anomalyBar.classList.add("hidden");
+    }
+
+    const agents = (summary && (summary.perAgent || summary.agents || summary.byAgent)) || [];
+    const agentRows = Array.isArray(agents)
+      ? agents
+      : Object.keys(agents).map((k) => Object.assign({ agentProfile: k }, agents[k]));
+
+    if (agentRows.length === 0) {
+      els.auditSummaryPanel.classList.add("hidden");
+      return;
+    }
+
+    els.auditSummaryPanel.classList.remove("hidden");
+    const totalEvents = summary.totalEvents ?? agentRows.reduce((acc, r) => acc + (r.totalRequests || r.total || 0), 0);
+    const totalRedactions = summary.totalRedactions ?? agentRows.reduce((acc, r) => acc + (r.totalRedactions || r.redactionsCount || 0), 0);
+    els.summaryTotals.textContent = totalEvents + " events · " + totalRedactions + " redactions";
+
+    const anomaliesByAgent = new Map();
+    for (const a of anomalies) {
+      if (a && a.agentProfile) {
+        const key = String(a.agentProfile).toLowerCase();
+        if (!anomaliesByAgent.has(key)) anomaliesByAgent.set(key, []);
+        anomaliesByAgent.get(key).push(a.code || a.description || "Anomaly");
+      }
+    }
+
+    els.summaryTbody.textContent = "";
+    for (const row of agentRows) {
+      const tr = el("tr");
+      const name = row.agentProfile || row.agent || "unknown";
+      tr.appendChild(el("td", "mono", name));
+      tr.appendChild(el("td", "num", row.totalRequests ?? row.total ?? 0));
+      tr.appendChild(el("td", "num", row.allowedCount ?? row.allowed ?? 0));
+      tr.appendChild(el("td", "num", row.deniedCount ?? row.denied ?? 0));
+      tr.appendChild(el("td", "num", row.totalRedactions ?? row.redactionsCount ?? 0));
+
+      const flagsTd = el("td");
+      const flags = row.anomalies || row.flags || anomaliesByAgent.get(String(name).toLowerCase()) || [];
+      if (flags.length > 0) {
+        flagsTd.appendChild(makeChipList(flags, false));
+      } else {
+        flagsTd.appendChild(el("span", "muted-text", "Normal"));
+      }
+      tr.appendChild(flagsTd);
+      els.summaryTbody.appendChild(tr);
+    }
+  }
+
+  async function loadAuditEvents() {
+    const params = new URLSearchParams();
+    const agent = els.auditFilterAgent.value.trim();
+    const secret = els.auditFilterSecret.value.trim();
+    const decision = els.auditFilterDecision.value;
+    const limit = els.auditFilterLimit.value;
+    if (agent) params.set("agent", agent);
+    if (secret) params.set("secret", secret);
+    if (decision) params.set("decision", decision);
+    if (limit) params.set("limit", limit);
+
+    try {
+      const data = await apiFetch("/api/audit" + (params.toString() ? "?" + params.toString() : ""));
+      state.auditEvents = Array.isArray(data) ? data : (data.events || []);
+      renderAuditEvents();
+    } catch (err) {
+      if (err.message !== "Unauthorized") {
+        showToast("Failed to load audit events: " + err.message, "err");
+      }
+    }
+  }
+
+  function renderAuditEvents() {
+    els.auditTbody.textContent = "";
+    if (state.auditEvents.length === 0) {
+      const tr = el("tr");
+      const td = el("td", "table-empty", "No audit events recorded for the current filter.");
+      td.colSpan = 10;
+      tr.appendChild(td);
+      els.auditTbody.appendChild(tr);
+      return;
+    }
+
+    for (const ev of state.auditEvents.slice().reverse()) {
+      const tr = el("tr");
+      tr.appendChild(el("td", "num mono", ev.seq));
+      tr.appendChild(el("td", "tabular muted-text col-time", formatUtc(ev.timestamp)));
+      tr.appendChild(el("td", "mono", ev.agentProfile || "-"));
+      tr.appendChild(el("td", "mono", ev.action || "-"));
+      tr.appendChild(el("td", "mono", ev.secretName || "-"));
+      tr.appendChild(el("td", "mono muted-text", ev.targetHost || "-"));
+
+      const decTd = el("td");
+      const dec = ev.decision || "Error";
+      const decClass = dec === "Allow" ? "badge badge-allow" : "badge badge-deny";
+      decTd.appendChild(el("span", decClass, dec));
+      tr.appendChild(decTd);
+
+      const redTd = el("td", "num");
+      const redCount = ev.redactionsCount ?? 0;
+      if (redCount > 0) {
+        redTd.appendChild(el("span", "badge badge-redact", redCount));
+      } else {
+        redTd.appendChild(el("span", "muted-text", "0"));
+      }
+      tr.appendChild(redTd);
+
+      tr.appendChild(el("td", "num muted-text", (ev.durationMs ?? 0) + " ms"));
+      tr.appendChild(el("td", "muted-text col-note", ev.note || ""));
+
+      els.auditTbody.appendChild(tr);
+    }
+  }
+
+  async function downloadAuditExport(format) {
+    try {
+      const res = await apiFetch("/api/audit/export?format=" + encodeURIComponent(format), { rawResponse: true });
+      const blob = await res.blob();
+      triggerDownload(blob, "hasp-audit." + format);
+      showToast("Exported audit log as " + format.toUpperCase() + ".", "ok");
+    } catch (err) {
+      showToast("Export failed: " + err.message, "err");
+    }
+  }
+
+  /* ================= Export & Import ================= */
+
+  function triggerDownload(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function updateExportModeUi() {
+    const selected = els.exportForm.querySelector('input[name="exportFormat"]:checked');
+    const isEnc = !selected || selected.value === "enc";
+    els.exportPassphraseFields.classList.toggle("hidden", !isEnc);
+    els.btnRunExport.textContent = isEnc ? "Download encrypted backup" : "Download metadata JSON";
+  }
+
+  async function handleExportSubmit(e) {
+    e.preventDefault();
+    const selected = els.exportForm.querySelector('input[name="exportFormat"]:checked');
+    const format = selected ? selected.value : "enc";
+    const scope = els.exportScope.value.trim() || null;
+
+    if (format === "enc") {
+      const p1 = els.exportPassphrase.value;
+      const p2 = els.exportPassphraseConfirm.value;
+      if (!p1 || p1.length < 8) {
+        showToast("Enter a backup passphrase (at least 8 characters).", "err");
+        return;
+      }
+      if (p1 !== p2) {
+        showToast("Passphrases do not match.", "err");
+        return;
+      }
+    }
+
+    els.btnRunExport.disabled = true;
+    try {
+      const res = await apiFetch("/api/export", {
+        method: "POST",
+        json: {
+          format,
+          scope,
+          passphrase: format === "enc" ? els.exportPassphrase.value : null,
+        },
+        rawResponse: true,
+      });
+      const blob = await res.blob();
+      const stamp = new Date().toISOString().slice(0, 10);
+      const filename = format === "enc"
+        ? "hasp-backup-" + stamp + ".hasp.enc"
+        : "hasp-metadata-" + stamp + ".json";
+      triggerDownload(blob, filename);
+      els.exportPassphrase.value = "";
+      els.exportPassphraseConfirm.value = "";
+      showToast("Downloaded " + filename + ".", "ok");
+    } catch (err) {
+      showToast("Export failed: " + err.message, "err");
+    } finally {
+      els.btnRunExport.disabled = false;
+    }
+  }
+
+  async function handleImportSubmit(e) {
+    e.preventDefault();
+    els.importResult.classList.add("hidden");
+    const file = els.importFile.files && els.importFile.files[0];
+    if (!file) {
+      showToast("Select a .hasp.enc backup file first.", "err");
+      return;
+    }
+    const passphrase = els.importPassphrase.value;
+    if (!passphrase) {
+      showToast("Enter the backup passphrase.", "err");
+      return;
+    }
+
+    const btn = document.getElementById("btn-run-import");
+    btn.disabled = true;
+    try {
+      const buffer = await file.arrayBuffer();
+      const base64 = arrayBufferToBase64(buffer);
+      const res = await apiFetch("/api/import", {
+        method: "POST",
+        json: {
+          bundleBase64: base64,
+          passphrase,
+          overwrite: els.importConflict.value === "overwrite",
+        },
+      });
+      els.importResult.textContent =
+        "Import complete: " +
+        (res.importedCount ?? res.imported ?? 0) + " imported, " +
+        (res.overwrittenCount ?? res.updated ?? 0) + " overwritten, " +
+        (res.skippedCount ?? res.skipped ?? 0) + " skipped.";
+      els.importResult.className = "inline-result is-ok";
+      els.importPassphrase.value = "";
+      els.importFile.value = "";
+      await loadSecrets();
+    } catch (err) {
+      els.importResult.textContent = "Import failed: " + err.message;
+      els.importResult.className = "inline-result is-err";
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  function arrayBufferToBase64(buffer) {
+    const bytes = new Uint8Array(buffer);
+    let binary = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+  }
+
+  /* ================= Event Wiring ================= */
+
+  function bindEvents() {
+    for (const item of els.navItems) {
+      item.addEventListener("click", () => switchView(item.dataset.view));
+    }
+
+    els.themeToggle.addEventListener("click", () => {
+      const current = document.documentElement.getAttribute("data-theme");
+      applyTheme(current === "dark" ? "light" : "dark");
+    });
+
+    els.lockBtn.addEventListener("click", () => {
+      state.token = "";
+      sessionStorage.removeItem(SESSION_TOKEN_KEY);
+      els.tokenReveal.classList.add("hidden");
+      els.tokenRevealValue.textContent = "";
+      showAuthGate("");
+    });
+
+    els.authForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const candidate = els.authTokenInput.value.trim();
+      if (!candidate) return;
+      state.token = candidate;
+      try {
+        await apiFetch("/api/secrets");
+        sessionStorage.setItem(SESSION_TOKEN_KEY, candidate);
+        els.authTokenInput.value = "";
+        hideAuthGate();
+        await bootstrapData();
+      } catch (err) {
+        state.token = "";
+        sessionStorage.removeItem(SESSION_TOKEN_KEY);
+        showAuthGate(err.message || "Invalid admin token.");
+      }
+    });
+
+    els.secretSearch.addEventListener("input", renderSecrets);
+    els.secretScopeFilter.addEventListener("change", renderSecrets);
+    document.getElementById("btn-refresh-secrets").addEventListener("click", loadSecrets);
+
+    els.profileSearch.addEventListener("input", renderProfiles);
+    document.getElementById("btn-refresh-profiles").addEventListener("click", loadProfiles);
+
+    document.getElementById("btn-copy-token").addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(els.tokenRevealValue.textContent || "");
+        showToast("Token copied to clipboard.", "ok");
+      } catch {
+        showToast("Select and copy the token manually.", "err");
+      }
+    });
+    document.getElementById("btn-dismiss-token").addEventListener("click", () => {
+      els.tokenReveal.classList.add("hidden");
+      els.tokenRevealValue.textContent = "";
+    });
+
+    document.getElementById("btn-verify-chain").addEventListener("click", loadAuditVerify);
+    document.getElementById("btn-export-audit-json").addEventListener("click", () => downloadAuditExport("json"));
+    document.getElementById("btn-export-audit-csv").addEventListener("click", () => downloadAuditExport("csv"));
+
+    els.auditFilterForm.addEventListener("submit", (e) => {
+      e.preventDefault();
+      loadAuditEvents();
+    });
+    document.getElementById("btn-reset-audit").addEventListener("click", () => {
+      els.auditFilterAgent.value = "";
+      els.auditFilterSecret.value = "";
+      els.auditFilterDecision.value = "";
+      els.auditFilterLimit.value = "100";
+      loadAuditEvents();
+    });
+
+    for (const radio of els.exportForm.querySelectorAll('input[name="exportFormat"]')) {
+      radio.addEventListener("change", updateExportModeUi);
+    }
+    els.exportForm.addEventListener("submit", handleExportSubmit);
+    els.importForm.addEventListener("submit", handleImportSubmit);
+
+    els.drawerClose.addEventListener("click", closeDrawer);
+    els.drawerBackdrop.addEventListener("click", closeDrawer);
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !els.drawer.classList.contains("hidden")) {
+        closeDrawer();
+      }
+    });
+  }
+
+  async function bootstrapData() {
+    await loadHealth();
+    await loadSecrets();
+    if (state.view === "profiles") await loadProfiles();
+    if (state.view === "audit") await loadAuditAll();
+  }
+
+  async function init() {
+    initTheme();
+    bindEvents();
+    renderHeader();
+    updateExportModeUi();
+    await loadHealth();
+    if (!state.token) {
+      showAuthGate("");
+      return;
+    }
+    await bootstrapData();
+  }
+
+  init();
+})();

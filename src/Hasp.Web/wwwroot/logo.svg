@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" role="img" aria-label="Hasp logo">
+  <rect x="2.5" y="7" width="19" height="10" rx="1.75" stroke="#141517" stroke-width="1.75"/>
+  <path d="M7.5 7V17" stroke="#141517" stroke-width="1.75"/>
+  <path d="M12.5 7V5a2.5 2.5 0 0 1 5 0v2M15 10v4" stroke="#9A6515" stroke-width="2" stroke-linecap="square"/>
+</svg>
