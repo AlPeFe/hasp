@@ -17,7 +17,14 @@ public sealed record HaspWebOptions(
     string ListenAddress = "127.0.0.1:8443",
     bool AllowNonLoopback = false,
     string? AdminToken = null,
-    string Version = "0.1.0");
+    string Version = "0.2.0",
+    string? PublicBaseUrl = null,
+    bool EnableRemoteBroker = true,
+    IBrokerRpcDispatcher? BrokerDispatcher = null,
+    BitwardenSecretResolver? BitwardenResolver = null,
+    ApprovalCoordinator? Approvals = null,
+    SecretRequestCoordinator? SecretRequests = null,
+    TelegramNotifier? TelegramNotifier = null);
 
 public sealed class HaspWebServer : IAsyncDisposable
 {
@@ -213,7 +220,7 @@ public static class HaspWebHost
         var app = builder.Build();
         var displayBind = host.Contains(':', StringComparison.Ordinal) ? $"[{host}]:{port}" : $"{host}:{port}";
 
-        ConfigureMiddlewareAndRoutes(app, vault, policy, auditLog, adminToken, opts.Version, displayBind);
+        ConfigureMiddlewareAndRoutes(app, vault, policy, auditLog, adminToken, opts, displayBind);
 
         return (app, adminToken, host, port);
     }
@@ -252,9 +259,15 @@ public static class HaspWebHost
         PolicyEngine policy,
         AgenticAuditLog auditLog,
         string adminToken,
-        string version,
+        HaspWebOptions options,
         string bindAddress)
     {
+        var version = options.Version;
+        var bwResolver = options.BitwardenResolver ?? new BitwardenSecretResolver(vault);
+        var approvals = options.Approvals;
+        var secretRequests = options.SecretRequests;
+        var telegramNotifier = options.TelegramNotifier;
+        var brokerDispatcher = options.BrokerDispatcher;
         var embeddedAssets = LoadEmbeddedAssets();
 
         // Security headers + API auth/CSRF gate on every request.
@@ -284,6 +297,12 @@ public static class HaspWebHost
                     return;
                 }
             }
+            else if (context.Request.Path.StartsWithSegments("/broker", StringComparison.OrdinalIgnoreCase) ||
+                     context.Request.Path.StartsWithSegments("/request-api", StringComparison.OrdinalIgnoreCase))
+            {
+                context.Response.Headers["Cache-Control"] = "no-store";
+                context.Response.Headers["Pragma"] = "no-cache";
+            }
 
             await next(context).ConfigureAwait(false);
         });
@@ -300,17 +319,237 @@ public static class HaspWebHost
             });
         }
 
+        // One-time secret request SPA route (/request/{token})
+        var indexAsset = embeddedAssets["/"];
+        app.MapGet("/request/{token}", async (HttpContext ctx) =>
+        {
+            ctx.Response.ContentType = indexAsset.ContentType;
+            ctx.Response.Headers["Cache-Control"] = "no-store";
+            await ctx.Response.Body.WriteAsync(indexAsset.Bytes, ctx.RequestAborted).ConfigureAwait(false);
+        });
+
+        // Remote agent broker RPC endpoint (for remote hosts over HTTPS / Cloudflare Tunnel + Access).
+        // Authenticated strictly via per-agent HASP_TOKEN; admin methods are never accepted here.
+        if (options.EnableRemoteBroker && brokerDispatcher is not null)
+        {
+            app.MapPost("/broker/rpc", async (HttpRequest req, CancellationToken ct) =>
+            {
+                if (!HasValidCsrfHeader(req))
+                {
+                    return Results.Json(
+                        new BrokerRpcResponse(null, false, Error: new BrokerRpcError("forbidden", $"Missing required {CsrfHeaderName}: {CsrfHeaderValue} header.")),
+                        HaspJson.Compact,
+                        statusCode: StatusCodes.Status403Forbidden);
+                }
+
+                var agentToken = ExtractBearerToken(req);
+                if (string.IsNullOrWhiteSpace(agentToken))
+                {
+                    return Results.Json(
+                        new BrokerRpcResponse(null, false, Error: new BrokerRpcError("unauthorized", "Missing agent Bearer token.", AuditDecision.DenyPolicy)),
+                        HaspJson.Compact,
+                        statusCode: StatusCodes.Status401Unauthorized);
+                }
+
+                var body = await ReadJsonAsync<RemoteBrokerRpcRequest>(req).ConfigureAwait(false);
+                if (body is null || string.IsNullOrWhiteSpace(body.Method))
+                {
+                    return Results.Json(
+                        new BrokerRpcResponse(null, false, Error: new BrokerRpcError("invalid_request", "RPC method is required.")),
+                        HaspJson.Compact,
+                        statusCode: StatusCodes.Status400BadRequest);
+                }
+
+                var cfEmail = req.Headers["CF-Access-Authenticated-User-Email"].FirstOrDefault();
+                var rpcResp = await brokerDispatcher.DispatchAgentRpcAsync(
+                    body.Id,
+                    agentToken,
+                    body.Method,
+                    body.Params,
+                    cfEmail,
+                    ct).ConfigureAwait(false);
+
+                var statusCode = rpcResp.Ok
+                    ? StatusCodes.Status200OK
+                    : (rpcResp.Error?.Code == "unauthorized" ? StatusCodes.Status401Unauthorized : StatusCodes.Status200OK);
+
+                return Results.Json(rpcResp, HaspJson.Compact, statusCode: statusCode);
+            });
+        }
+
+        // One-time secret request API (fnox MCP style; capability is the 192-bit single-use token).
+        app.MapGet("/request-api/{token}", (string token) =>
+        {
+            if (secretRequests is null)
+            {
+                return NotFound("Secret requests are not enabled.");
+            }
+
+            var session = secretRequests.GetSession(token);
+            if (session is null)
+            {
+                return NotFound("Secret request not found or expired.");
+            }
+
+            return Results.Json(new
+            {
+                session.SecretName,
+                session.AgentProfile,
+                session.Reason,
+                session.Description,
+                session.Scopes,
+                session.AllowedHosts,
+                session.AllowedMethods,
+                session.AllowedPaths,
+                session.EnvVarName,
+                session.ReplaceExisting,
+                session.Status,
+                session.ExpiresAt,
+                session.StoredBackend
+            }, HaspJson.Compact);
+        });
+
+        app.MapPost("/request-api/{token}/submit", async (string token, HttpRequest req) =>
+        {
+            if (!HasValidCsrfHeader(req))
+            {
+                return Results.Json(new { error = $"Missing {CsrfHeaderName}: {CsrfHeaderValue} header." }, HaspJson.Compact, statusCode: StatusCodes.Status403Forbidden);
+            }
+
+            if (secretRequests is null)
+            {
+                return NotFound("Secret requests are not enabled.");
+            }
+
+            var session = secretRequests.GetSession(token);
+            if (session is null)
+            {
+                return NotFound("Secret request not found.");
+            }
+
+            if (session.Status != SecretRequestStatus.Pending)
+            {
+                return BadRequest($"This secret request is already {session.Status.ToString().ToLowerInvariant()} and cannot be reused.");
+            }
+
+            var body = await ReadJsonAsync<FulfillSecretRequestBody>(req).ConfigureAwait(false);
+            if (body is null)
+            {
+                return BadRequest("Invalid JSON request body.");
+            }
+
+            var backend = body.Backend ?? SecretBackend.Local;
+            if (backend == SecretBackend.Local && string.IsNullOrEmpty(body.Value))
+            {
+                return BadRequest("Secret value is required for Local vault.enc storage.");
+            }
+
+            if (backend == SecretBackend.Bitwarden && !BitwardenSecretResolver.IsValidReference(body.ExternalRef))
+            {
+                return BadRequest("Valid Bitwarden reference is required (e.g. bw://item-name/password or bw://item-name/fields.API_KEY).");
+            }
+
+            if (!session.ReplaceExisting && vault.GetMetadata(session.SecretName) is not null)
+            {
+                return BadRequest($"Secret '{session.SecretName}' was created while this page was open.");
+            }
+
+            var hosts = body.AllowedHosts ?? session.AllowedHosts;
+            foreach (var pattern in hosts)
+            {
+                if (!HostPolicy.IsValidHostPattern(pattern))
+                {
+                    return BadRequest($"Invalid allowed host pattern '{pattern}'.");
+                }
+            }
+
+            var methods = body.AllowedMethods ?? session.AllowedMethods;
+            var paths = body.AllowedPaths ?? session.AllowedPaths;
+
+            // Consume single-use token atomically before writing so concurrent submits cannot duplicate.
+            var consumed = secretRequests.TryComplete(token, backend);
+            if (consumed is null)
+            {
+                return BadRequest("This secret request was already used or expired.");
+            }
+
+            try
+            {
+                var meta = vault.SetSecret(
+                    name: session.SecretName,
+                    value: body.Value ?? string.Empty,
+                    description: body.Description ?? session.Description,
+                    scopes: session.Scopes,
+                    allowedHosts: hosts,
+                    allowRawRead: false,
+                    envVarName: body.EnvVarName ?? session.EnvVarName,
+                    tags: null,
+                    backend: backend,
+                    externalRef: body.ExternalRef,
+                    allowedMethods: methods,
+                    allowedPaths: paths,
+                    requireApproval: body.RequireApproval ?? false,
+                    allowApprovalRawRead: body.AllowApprovalRawRead ?? false);
+
+                auditLog.Append(
+                    agentProfile: "human-request-page",
+                    action: "secret_request_fulfilled",
+                    decision: AuditDecision.Allow,
+                    secretName: meta.Name,
+                    note: $"Requested by {session.AgentProfile}; stored in {backend}");
+
+                return Results.Json(new { saved = true, secret = meta }, HaspJson.Compact);
+            }
+            catch (ArgumentException ex)
+            {
+                return BadRequest(ex.Message);
+            }
+        });
+
+        app.MapPost("/request-api/{token}/decline", (string token, HttpRequest req) =>
+        {
+            if (!HasValidCsrfHeader(req))
+            {
+                return Results.Json(new { error = $"Missing {CsrfHeaderName}: {CsrfHeaderValue} header." }, HaspJson.Compact, statusCode: StatusCodes.Status403Forbidden);
+            }
+
+            if (secretRequests is null)
+            {
+                return NotFound("Secret requests are not enabled.");
+            }
+
+            var declined = secretRequests.TryDecline(token);
+            if (declined is null)
+            {
+                return BadRequest("Secret request not found or already closed.");
+            }
+
+            auditLog.Append(
+                agentProfile: "human-request-page",
+                action: "secret_request_declined",
+                decision: AuditDecision.DenyApproval,
+                secretName: declined.SecretName,
+                note: $"Declined request from {declined.AgentProfile}");
+
+            return Results.Json(new { declined = true, status = declined.Status }, HaspJson.Compact);
+        });
+
         // Health
         app.MapGet("/api/health", () =>
         {
-            var chain = auditLog.VerifyChain();
+            var chain = auditLog.VerifyChain(vault.GetAuditAnchor());
+            var pendingApprovals = approvals?.List(pendingOnly: true).Count ?? 0;
             return Results.Json(new
             {
                 status = "ok",
                 version,
                 bindAddress,
+                publicBaseUrl = policy.GetPublicBaseUrl(),
+                remoteBrokerEnabled = options.EnableRemoteBroker && brokerDispatcher is not null,
                 secretsCount = vault.Count,
                 profilesCount = policy.ListProfiles(includeRevoked: true).Count,
+                pendingApprovalsCount = pendingApprovals,
+                telegramEnabled = policy.GetTelegramSettings().Enabled,
                 chainValid = chain.IsValid
             }, HaspJson.Compact);
         });
@@ -343,9 +582,15 @@ public static class HaspWebHost
                 return BadRequest("Secret name is required.");
             }
 
-            if (string.IsNullOrEmpty(body.Value))
+            var backend = body.Backend ?? SecretBackend.Local;
+            if (backend == SecretBackend.Local && string.IsNullOrEmpty(body.Value))
             {
-                return BadRequest("Secret value is required.");
+                return BadRequest("Secret value is required when backend is Local.");
+            }
+
+            if (backend == SecretBackend.Bitwarden && !BitwardenSecretResolver.IsValidReference(body.ExternalRef))
+            {
+                return BadRequest("Valid Bitwarden reference is required (e.g. bw://item-name/password or bw://item-name/fields.API_KEY).");
             }
 
             if (body.AllowedHosts is not null)
@@ -363,20 +608,26 @@ public static class HaspWebHost
             {
                 var meta = vault.SetSecret(
                     name: body.Name.Trim(),
-                    value: body.Value,
+                    value: body.Value ?? string.Empty,
                     description: body.Description ?? string.Empty,
                     scopes: body.Scopes,
                     allowedHosts: body.AllowedHosts,
                     allowRawRead: body.AllowRawRead ?? false,
                     envVarName: body.EnvVarName,
-                    tags: body.Tags);
+                    tags: body.Tags,
+                    backend: backend,
+                    externalRef: body.ExternalRef,
+                    allowedMethods: body.AllowedMethods,
+                    allowedPaths: body.AllowedPaths,
+                    requireApproval: body.RequireApproval ?? false,
+                    allowApprovalRawRead: body.AllowApprovalRawRead ?? false);
 
                 auditLog.Append(
                     agentProfile: "admin",
                     action: "secret_set",
                     decision: AuditDecision.Allow,
                     secretName: meta.Name,
-                    note: "Stored via web console");
+                    note: $"Stored via web console (backend={meta.Backend})");
 
                 return Results.Json(meta, HaspJson.Compact, statusCode: StatusCodes.Status201Created);
             }
@@ -468,7 +719,8 @@ public static class HaspWebHost
                     allowHttp: body.AllowHttp ?? true,
                     allowExec: body.AllowExec ?? false,
                     allowRawRead: body.AllowRawRead ?? false,
-                    maxRequestsPerMinute: body.MaxRequestsPerMinute ?? 60);
+                    maxRequestsPerMinute: body.MaxRequestsPerMinute ?? 60,
+                    allowedExecCommands: body.AllowedExecCommands);
 
                 auditLog.Append(
                     agentProfile: "admin",
@@ -511,6 +763,209 @@ public static class HaspWebHost
                 return Results.Json(new { revoked = true, name = validated }, HaspJson.Compact);
             }
             catch (ArgumentException ex)
+            {
+                return BadRequest(ex.Message);
+            }
+        });
+
+        app.MapPost("/api/profiles/revoke-all", () =>
+        {
+            var count = policy.RevokeAllProfiles();
+            auditLog.Append(
+                agentProfile: "admin",
+                action: "profile_revoke_all",
+                decision: AuditDecision.Allow,
+                note: $"Emergency killswitch via web console (revoked={count})");
+
+            return Results.Json(new { revokedCount = count }, HaspJson.Compact);
+        });
+
+        // Human Approvals (ask & break-glass ask_raw)
+        app.MapGet("/api/approvals", (HttpRequest req) =>
+        {
+            var pendingOnly = string.Equals(req.Query["pendingOnly"].FirstOrDefault(), "true", StringComparison.OrdinalIgnoreCase);
+            var list = approvals?.List(pendingOnly) ?? [];
+            return Results.Json(list, HaspJson.Compact);
+        });
+
+        app.MapPost("/api/approvals/{id}/decide", async (string id, HttpRequest req) =>
+        {
+            if (approvals is null)
+            {
+                return NotFound("Approval coordinator is not enabled.");
+            }
+
+            var body = await ReadJsonAsync<ApprovalDecisionBody>(req).ConfigureAwait(false);
+            if (body is null)
+            {
+                return BadRequest("Invalid JSON request body.");
+            }
+
+            var cfEmail = req.Headers["CF-Access-Authenticated-User-Email"].FirstOrDefault();
+            var decidedBy = string.IsNullOrWhiteSpace(cfEmail) ? "web-admin" : $"web:{cfEmail}";
+            var updated = approvals.Decide(id, body.Approve, decidedBy);
+            if (updated is null)
+            {
+                return NotFound($"Approval request '{id}' not found.");
+            }
+
+            auditLog.Append(
+                agentProfile: decidedBy,
+                action: body.Approve ? "approval.approve" : "approval.deny",
+                decision: AuditDecision.Allow,
+                secretName: updated.SecretName,
+                note: $"id={updated.Id} isRawRead={updated.IsRawRead} status={updated.Status}");
+
+            return Results.Json(updated, HaspJson.Compact);
+        });
+
+        // Settings: Bitwarden Free + Optional Telegram + Public Base URL
+        app.MapGet("/api/settings", () =>
+        {
+            var tg = policy.GetTelegramSettings();
+            return Results.Json(new
+            {
+                publicBaseUrl = policy.GetPublicBaseUrl(),
+                approvalTimeoutSeconds = policy.GetApprovalTimeoutSeconds(),
+                telegram = new
+                {
+                    enabled = tg.Enabled,
+                    chatId = tg.ChatId,
+                    hasBotToken = vault.HasSystemSecret(TelegramNotifier.BotTokenSystemSecretKey)
+                },
+                bitwarden = new
+                {
+                    hasStoredSession = vault.HasSystemSecret(BitwardenSecretResolver.SessionSystemSecretKey)
+                }
+            }, HaspJson.Compact);
+        });
+
+        app.MapPost("/api/settings/public-url", async (HttpRequest req) =>
+        {
+            var body = await ReadJsonAsync<PublicUrlRequest>(req).ConfigureAwait(false);
+            if (body is null)
+            {
+                return BadRequest("Invalid JSON request body.");
+            }
+
+            try
+            {
+                var updated = policy.UpdatePublicBaseUrl(body.PublicBaseUrl);
+                auditLog.Append("admin", "settings.public_url", AuditDecision.Allow, note: $"url={updated ?? "(local)"}");
+                return Results.Json(new { publicBaseUrl = updated }, HaspJson.Compact);
+            }
+            catch (ArgumentException ex)
+            {
+                return BadRequest(ex.Message);
+            }
+        });
+
+        app.MapPost("/api/settings/telegram", async (HttpRequest req) =>
+        {
+            var body = await ReadJsonAsync<UpdateTelegramRequest>(req).ConfigureAwait(false);
+            if (body is null)
+            {
+                return BadRequest("Invalid JSON request body.");
+            }
+
+            if (body.ClearBotToken == true)
+            {
+                vault.RemoveSystemSecret(TelegramNotifier.BotTokenSystemSecretKey);
+            }
+            else if (!string.IsNullOrWhiteSpace(body.BotToken))
+            {
+                vault.SetSystemSecret(TelegramNotifier.BotTokenSystemSecretKey, body.BotToken.Trim());
+            }
+
+            var existing = policy.GetTelegramSettings();
+            var chatId = body.ChatId is not null ? body.ChatId : existing.ChatId;
+            var enabled = body.Enabled ?? existing.Enabled;
+
+            if (enabled && (string.IsNullOrWhiteSpace(chatId) || !vault.HasSystemSecret(TelegramNotifier.BotTokenSystemSecretKey)))
+            {
+                return BadRequest("Both Telegram bot token and chat ID are required to enable Telegram notifications.");
+            }
+
+            var updated = policy.UpdateTelegramSettings(enabled, chatId);
+            auditLog.Append("admin", "settings.telegram", AuditDecision.Allow, note: $"enabled={updated.Enabled}");
+
+            return Results.Json(new
+            {
+                enabled = updated.Enabled,
+                chatId = updated.ChatId,
+                hasBotToken = vault.HasSystemSecret(TelegramNotifier.BotTokenSystemSecretKey)
+            }, HaspJson.Compact);
+        });
+
+        app.MapPost("/api/settings/telegram/test", async (CancellationToken ct) =>
+        {
+            if (telegramNotifier is null)
+            {
+                await using var temp = new TelegramNotifier(vault, policy, approvals ?? new ApprovalCoordinator(), auditLog);
+                var (ok, msg) = await temp.SendTestMessageAsync(ct).ConfigureAwait(false);
+                return ok ? Results.Json(new { ok, message = msg }, HaspJson.Compact) : BadRequest(msg);
+            }
+
+            var (sent, detail) = await telegramNotifier.SendTestMessageAsync(ct).ConfigureAwait(false);
+            return sent ? Results.Json(new { ok = sent, message = detail }, HaspJson.Compact) : BadRequest(detail);
+        });
+
+        app.MapGet("/api/bitwarden/status", async (CancellationToken ct) =>
+        {
+            var status = await bwResolver.GetStatusAsync(ct).ConfigureAwait(false);
+            return Results.Json(status, HaspJson.Compact);
+        });
+
+        app.MapGet("/api/bitwarden/items", async (HttpRequest req, CancellationToken ct) =>
+        {
+            try
+            {
+                var search = req.Query["search"].FirstOrDefault();
+                var items = await bwResolver.ListItemSummariesAsync(search, ct).ConfigureAwait(false);
+                return Results.Json(items, HaspJson.Compact);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                return BadRequest(ex.Message);
+            }
+        });
+
+        app.MapPost("/api/bitwarden/session", async (HttpRequest req) =>
+        {
+            var body = await ReadJsonAsync<BitwardenSessionRequest>(req).ConfigureAwait(false);
+            if (body is null)
+            {
+                return BadRequest("Invalid JSON request body.");
+            }
+
+            if (body.Clear == true)
+            {
+                vault.RemoveSystemSecret(BitwardenSecretResolver.SessionSystemSecretKey);
+                bwResolver.ClearCache();
+                auditLog.Append("admin", "bitwarden.session.clear", AuditDecision.Allow);
+                return Results.Json(new { hasStoredSession = false }, HaspJson.Compact);
+            }
+
+            if (string.IsNullOrWhiteSpace(body.Session))
+            {
+                return BadRequest("BW_SESSION value is required.");
+            }
+
+            vault.SetSystemSecret(BitwardenSecretResolver.SessionSystemSecretKey, body.Session.Trim());
+            bwResolver.ClearCache();
+            auditLog.Append("admin", "bitwarden.session.set", AuditDecision.Allow);
+            return Results.Json(new { hasStoredSession = true }, HaspJson.Compact);
+        });
+
+        app.MapPost("/api/bitwarden/sync", async (CancellationToken ct) =>
+        {
+            try
+            {
+                await bwResolver.SyncAsync(ct).ConfigureAwait(false);
+                auditLog.Append("admin", "bitwarden.sync", AuditDecision.Allow);
+                return Results.Json(new { synced = true }, HaspJson.Compact);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 return BadRequest(ex.Message);
             }
@@ -559,7 +1014,7 @@ public static class HaspWebHost
 
         app.MapGet("/api/audit/verify", () =>
         {
-            var verification = auditLog.VerifyChain();
+            var verification = auditLog.VerifyChain(vault.GetAuditAnchor());
             return Results.Json(verification, HaspJson.Compact);
         });
 
@@ -705,16 +1160,26 @@ public static class HaspWebHost
         });
     }
 
-    private static bool IsAuthorized(HttpRequest request, string expectedToken)
+    private static string? ExtractBearerToken(HttpRequest request)
     {
         var authHeader = request.Headers.Authorization.FirstOrDefault();
         if (string.IsNullOrWhiteSpace(authHeader) ||
             !authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
         {
+            return null;
+        }
+
+        return authHeader["Bearer ".Length..].Trim();
+    }
+
+    private static bool IsAuthorized(HttpRequest request, string expectedToken)
+    {
+        var supplied = ExtractBearerToken(request);
+        if (string.IsNullOrWhiteSpace(supplied))
+        {
             return false;
         }
 
-        var supplied = authHeader["Bearer ".Length..].Trim();
         return VaultCrypto.FixedTimeEqualsUtf8(supplied, expectedToken);
     }
 
@@ -774,13 +1239,19 @@ public static class HaspWebHost
 
     private sealed record SetSecretRequest(
         string Name,
-        string Value,
+        string? Value,
         string? Description,
         string[]? Scopes,
         string[]? AllowedHosts,
         bool? AllowRawRead,
         string? EnvVarName,
-        string[]? Tags);
+        string[]? Tags,
+        SecretBackend? Backend,
+        string? ExternalRef,
+        string[]? AllowedMethods,
+        string[]? AllowedPaths,
+        bool? RequireApproval,
+        bool? AllowApprovalRawRead);
 
     private sealed record RotateSecretRequest(string Value);
 
@@ -790,7 +1261,37 @@ public static class HaspWebHost
         bool? AllowHttp,
         bool? AllowExec,
         bool? AllowRawRead,
-        int? MaxRequestsPerMinute);
+        int? MaxRequestsPerMinute,
+        string[]? AllowedExecCommands);
+
+    private sealed record RemoteBrokerRpcRequest(
+        string? Id,
+        string Method,
+        JsonElement? Params);
+
+    private sealed record FulfillSecretRequestBody(
+        SecretBackend? Backend,
+        string? Value,
+        string? ExternalRef,
+        string? Description,
+        string[]? AllowedHosts,
+        string[]? AllowedMethods,
+        string[]? AllowedPaths,
+        string? EnvVarName,
+        bool? RequireApproval,
+        bool? AllowApprovalRawRead);
+
+    private sealed record ApprovalDecisionBody(bool Approve);
+
+    private sealed record PublicUrlRequest(string? PublicBaseUrl);
+
+    private sealed record UpdateTelegramRequest(
+        bool? Enabled,
+        string? ChatId,
+        string? BotToken,
+        bool? ClearBotToken);
+
+    private sealed record BitwardenSessionRequest(string? Session, bool? Clear);
 
     private sealed record ExportRequest(
         string? Format,

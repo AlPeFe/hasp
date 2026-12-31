@@ -130,6 +130,242 @@ public static class HostPolicy
     public static bool IsValidHostPattern(string pattern) => TryParseHostPattern(pattern, out _);
 
     /// <summary>
+    /// Validates a path glob pattern for use in <c>allowed_paths</c> (must start with '/',
+    /// supports '*' single-segment and '**' multi-segment globs, rejects traversal and encoded slashes).
+    /// </summary>
+    public static bool IsValidPathPattern(string pattern)
+    {
+        if (string.IsNullOrWhiteSpace(pattern))
+        {
+            return false;
+        }
+
+        var trimmed = pattern.Trim();
+        if (!trimmed.StartsWith('/'))
+        {
+            return false;
+        }
+
+        if (trimmed.Contains('?') || trimmed.Contains('#') || trimmed.Contains('\\') || trimmed.Contains('\0'))
+        {
+            return false;
+        }
+
+        if (HasForbiddenEncodedPathTokens(trimmed))
+        {
+            return false;
+        }
+
+        var segments = trimmed.Split('/');
+        foreach (var seg in segments)
+        {
+            if (seg is "." or "..")
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Enforces per-secret HTTP method and URL path glob allowlists.
+    /// Rejects dot-segments ('.', '..'), backslashes, and encoded traversal/slash tokens
+    /// (%2F, %5C, %2E, %25) to prevent path-parser differential bypasses.
+    /// </summary>
+    public static (bool IsAllowed, string? DenyReason) ValidateMethodAndPath(
+        string targetUrl,
+        string httpMethod,
+        IReadOnlyCollection<string>? allowedMethods,
+        IReadOnlyCollection<string>? allowedPaths)
+    {
+        var methodUpper = (httpMethod ?? string.Empty).Trim().ToUpperInvariant();
+        if (allowedMethods is { Count: > 0 } &&
+            !allowedMethods.Any(m => string.Equals(m.Trim(), methodUpper, StringComparison.OrdinalIgnoreCase)))
+        {
+            return (false, $"HTTP method '{methodUpper}' is not permitted by secret allowed_methods ([{string.Join(", ", allowedMethods)}]).");
+        }
+
+        var rawPath = ExtractRawPath(targetUrl);
+        if (rawPath is null)
+        {
+            return (false, "Could not parse URL path for path policy validation.");
+        }
+
+        // Always reject dot-segments and backslashes on any secret-bearing request.
+        if (rawPath.Contains('\\') || HasDotSegments(rawPath) || HasForbiddenDotOrBackslashEncoding(rawPath))
+        {
+            return (false, $"URL path '{rawPath}' contains forbidden traversal segments or backslash encodings.");
+        }
+
+        if (allowedPaths is null || allowedPaths.Count == 0)
+        {
+            return (true, null);
+        }
+
+        // When path rules are active, strictly refuse %2F, %5C, %2E, and %25 to avoid proxy/upstream decoding mismatch.
+        if (HasForbiddenEncodedPathTokens(rawPath))
+        {
+            return (false, $"URL path '{rawPath}' contains forbidden percent-encoded slash or percent tokens (%2F, %5C, %2E, %25) while allowed_paths is enforced.");
+        }
+
+        foreach (var pattern in allowedPaths)
+        {
+            if (string.IsNullOrWhiteSpace(pattern))
+            {
+                continue;
+            }
+
+            if (MatchesPathGlob(rawPath, pattern.Trim()))
+            {
+                return (true, null);
+            }
+        }
+
+        return (false, $"URL path '{rawPath}' is not permitted by secret allowed_paths.");
+    }
+
+    private static string? ExtractRawPath(string targetUrl)
+    {
+        if (string.IsNullOrWhiteSpace(targetUrl))
+        {
+            return null;
+        }
+
+        var trimmed = targetUrl.Trim();
+        var schemeEnd = trimmed.IndexOf("://", StringComparison.Ordinal);
+        if (schemeEnd < 0)
+        {
+            return null;
+        }
+
+        var afterAuthority = trimmed.IndexOfAny(['/', '?', '#'], schemeEnd + 3);
+        if (afterAuthority < 0 || trimmed[afterAuthority] != '/')
+        {
+            return "/";
+        }
+
+        var endOfPath = trimmed.IndexOfAny(['?', '#'], afterAuthority);
+        return endOfPath < 0 ? trimmed[afterAuthority..] : trimmed[afterAuthority..endOfPath];
+    }
+
+    private static bool HasDotSegments(string path)
+    {
+        foreach (var seg in path.Split('/'))
+        {
+            if (seg is "." or "..")
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasForbiddenDotOrBackslashEncoding(string path) =>
+        path.Contains("%2e", StringComparison.OrdinalIgnoreCase) ||
+        path.Contains("%5c", StringComparison.OrdinalIgnoreCase);
+
+    private static bool HasForbiddenEncodedPathTokens(string path) =>
+        path.Contains("%2f", StringComparison.OrdinalIgnoreCase) ||
+        path.Contains("%5c", StringComparison.OrdinalIgnoreCase) ||
+        path.Contains("%2e", StringComparison.OrdinalIgnoreCase) ||
+        path.Contains("%25", StringComparison.OrdinalIgnoreCase);
+
+    private static bool MatchesPathGlob(string path, string pattern)
+    {
+        var pathSegs = SplitPathSegments(path);
+        var patSegs = SplitPathSegments(pattern);
+        return MatchSegments(pathSegs, 0, patSegs, 0);
+    }
+
+    private static string[] SplitPathSegments(string path) =>
+        path.TrimStart('/').Split('/', StringSplitOptions.None);
+
+    private static bool MatchSegments(string[] path, int pi, string[] pat, int qi)
+    {
+        while (qi < pat.Length)
+        {
+            if (pat[qi] == "**")
+            {
+                // Collapse consecutive **
+                while (qi + 1 < pat.Length && pat[qi + 1] == "**")
+                {
+                    qi++;
+                }
+
+                if (qi == pat.Length - 1)
+                {
+                    return true;
+                }
+
+                for (var skip = pi; skip <= path.Length; skip++)
+                {
+                    if (MatchSegments(path, skip, pat, qi + 1))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
+
+            if (pi >= path.Length)
+            {
+                return false;
+            }
+
+            if (!MatchSingleSegment(path[pi], pat[qi]))
+            {
+                return false;
+            }
+
+            pi++;
+            qi++;
+        }
+
+        return pi == path.Length;
+    }
+
+    private static bool MatchSingleSegment(string segment, string pattern)
+    {
+        var si = 0;
+        var pi = 0;
+        var starIdx = -1;
+        var matchIdx = 0;
+
+        while (si < segment.Length)
+        {
+            if (pi < pattern.Length && pattern[pi] == segment[si])
+            {
+                si++;
+                pi++;
+            }
+            else if (pi < pattern.Length && pattern[pi] == '*')
+            {
+                starIdx = pi++;
+                matchIdx = si;
+            }
+            else if (starIdx != -1)
+            {
+                pi = starIdx + 1;
+                si = ++matchIdx;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        while (pi < pattern.Length && pattern[pi] == '*')
+        {
+            pi++;
+        }
+
+        return pi == pattern.Length;
+    }
+
+    /// <summary>
     /// Returns true if the given bind host/address refers strictly to a loopback interface.
     /// </summary>
     public static bool IsLoopbackHost(string hostOrAddress)

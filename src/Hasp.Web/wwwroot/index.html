@@ -40,6 +40,14 @@
             <span>Agent Profiles</span>
           </button>
 
+          <button type="button" class="nav-item" data-view="approvals">
+            <svg class="nav-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.4"/>
+              <path d="M5.6 8.1L7.2 9.7L10.6 6.3" stroke="currentColor" stroke-width="1.4" stroke-linecap="square"/>
+            </svg>
+            <span>Approvals <span id="nav-approvals-badge" class="badge badge-redact hidden">0</span></span>
+          </button>
+
           <button type="button" class="nav-item" data-view="audit">
             <svg class="nav-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
               <path d="M2.5 4.5H13.5M2.5 8H10.5M2.5 11.5H12" stroke="currentColor" stroke-width="1.4" stroke-linecap="square"/>
@@ -52,6 +60,14 @@
               <path d="M8 2.5V10M5.2 7.2L8 10L10.8 7.2M2.5 12.5H13.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="square"/>
             </svg>
             <span>Export &amp; Backup</span>
+          </button>
+
+          <button type="button" class="nav-item" data-view="settings">
+            <svg class="nav-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <circle cx="8" cy="8" r="2.2" stroke="currentColor" stroke-width="1.4"/>
+              <path d="M8 2V3.8M8 12.2V14M2 8H3.8M12.2 8H14M3.7 3.7L5 5M11 11L12.3 12.3M12.3 3.7L11 5M5 11L3.7 12.3" stroke="currentColor" stroke-width="1.3" stroke-linecap="square"/>
+            </svg>
+            <span>Settings</span>
           </button>
         </nav>
       </div>
@@ -114,9 +130,10 @@
               <thead>
                 <tr>
                   <th scope="col">Handle</th>
+                  <th scope="col">Backend</th>
                   <th scope="col">Scopes</th>
-                  <th scope="col">Allowed hosts</th>
-                  <th scope="col">Raw read</th>
+                  <th scope="col">Allowed hosts / paths</th>
+                  <th scope="col">Approval</th>
                   <th scope="col" class="num">Rotations</th>
                   <th scope="col">Updated</th>
                   <th scope="col" class="col-actions">Actions</th>
@@ -124,7 +141,7 @@
               </thead>
               <tbody id="secrets-tbody">
                 <tr>
-                  <td colspan="7" class="table-empty">Loading secrets...</td>
+                  <td colspan="8" class="table-empty">Loading secrets...</td>
                 </tr>
               </tbody>
             </table>
@@ -154,6 +171,7 @@
             <input type="search" id="profile-search" class="input input-search" placeholder="Filter by profile name or scope" autocomplete="off" />
           </div>
           <div class="toolbar-group">
+            <button type="button" class="btn btn-danger-ghost btn-sm" id="btn-killswitch-profiles">Killswitch: Revoke all</button>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-profiles">Refresh</button>
           </div>
         </div>
@@ -175,6 +193,44 @@
               <tbody id="profiles-tbody">
                 <tr>
                   <td colspan="7" class="table-empty">Loading agent profiles...</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 2b: Approvals -->
+      <section id="view-approvals" class="view-section hidden" aria-label="Human Approvals">
+        <div class="toolbar">
+          <div class="toolbar-group">
+            <label class="checkbox-option">
+              <input type="checkbox" id="approvals-pending-only" checked />
+              <span>Pending only</span>
+            </label>
+          </div>
+          <div class="toolbar-group">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-approvals">Refresh</button>
+          </div>
+        </div>
+
+        <div class="surface-panel">
+          <div class="table-wrap">
+            <table class="data-table" id="approvals-table">
+              <thead>
+                <tr>
+                  <th scope="col">Agent</th>
+                  <th scope="col">Type</th>
+                  <th scope="col">Secret</th>
+                  <th scope="col">Target / Reason</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Expires (UTC)</th>
+                  <th scope="col" class="col-actions">Decision</th>
+                </tr>
+              </thead>
+              <tbody id="approvals-tbody">
+                <tr>
+                  <td colspan="7" class="table-empty">No approval requests.</td>
                 </tr>
               </tbody>
             </table>
@@ -237,7 +293,9 @@
               <option value="Allow">Allow</option>
               <option value="DenyScope">DenyScope</option>
               <option value="DenyHost">DenyHost</option>
+              <option value="DenyPath">DenyPath</option>
               <option value="DenyPolicy">DenyPolicy</option>
+              <option value="DenyApproval">DenyApproval</option>
               <option value="DenyRateLimit">DenyRateLimit</option>
               <option value="Error">Error</option>
             </select>
@@ -359,7 +417,126 @@
           </div>
         </div>
       </section>
+
+      <!-- View 5: Settings (Bitwarden Free, Optional Telegram, Remote Public URL) -->
+      <section id="view-settings" class="view-section hidden" aria-label="Settings">
+        <div class="split-grid">
+          <div class="surface-panel panel-padded">
+            <h2>Bitwarden Free (CLI)</h2>
+            <p class="panel-desc">Link items directly from your Bitwarden or Vaultwarden vault via <span class="mono">bw</span> without copying passwords into <span class="mono">vault.enc</span>.</p>
+            <div id="bw-status-box" class="notice-box">Checking Bitwarden CLI status...</div>
+            <form id="bw-session-form" class="form-stack">
+              <div class="field-group">
+                <label class="field-label" for="bw-session-input">BW_SESSION token (stored encrypted in vault.enc)</label>
+                <input type="password" id="bw-session-input" class="input mono" placeholder="Paste output of: bw unlock --raw" autocomplete="off" />
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary btn-sm">Save session</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-bw-sync">Sync vault</button>
+                <button type="button" class="btn btn-danger-ghost btn-sm" id="btn-bw-clear">Clear session</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="surface-panel panel-padded">
+            <h2>Telegram approvals (optional)</h2>
+            <p class="panel-desc">Toggle Telegram approval buttons on or off at any time. Web console approvals always work even when Telegram is off.</p>
+            <form id="tg-settings-form" class="form-stack">
+              <label class="checkbox-option">
+                <input type="checkbox" id="tg-enabled" />
+                <span>Enable Telegram approval notifications</span>
+              </label>
+              <div class="field-group">
+                <label class="field-label" for="tg-chat-id">Authorized Telegram Chat ID</label>
+                <input type="text" id="tg-chat-id" class="input mono" placeholder="123456789" autocomplete="off" />
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="tg-bot-token">Bot Token (encrypted in vault.enc; leave blank to keep existing)</label>
+                <input type="password" id="tg-bot-token" class="input mono" placeholder="123456:ABC..." autocomplete="new-password" />
+                <span class="field-hint" id="tg-token-hint">Token status: checking...</span>
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary btn-sm">Save Telegram settings</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btn-tg-test">Send test</button>
+              </div>
+            </form>
+          </div>
+
+          <div class="surface-panel panel-padded">
+            <h2>Remote access &amp; Cloudflare Tunnel</h2>
+            <p class="panel-desc">Public URL used for one-time <span class="mono">hasp_request_secret</span> links and Telegram alerts (e.g. behind Cloudflare Access).</p>
+            <form id="public-url-form" class="form-stack">
+              <div class="field-group">
+                <label class="field-label" for="public-url-input">Public base URL (optional)</label>
+                <input type="url" id="public-url-input" class="input mono" placeholder="https://hasp.alpefe.me" autocomplete="off" />
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary btn-sm">Save URL</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </section>
     </main>
+  </div>
+
+  <!-- Dedicated One-Time Secret Request Page (/request/<token>) -->
+  <div id="request-page" class="auth-gate hidden" role="main" aria-label="Store requested secret">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <svg class="brand-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <rect x="2.5" y="7" width="19" height="10" rx="1.75" stroke="currentColor" stroke-width="1.75"/>
+          <path d="M7.5 7V17" stroke="currentColor" stroke-width="1.75"/>
+          <path d="M12.5 7V5a2.5 2.5 0 0 1 5 0v2M15 10v4" class="brand-mark-accent" stroke-width="2" stroke-linecap="square"/>
+        </svg>
+        <span class="brand-name">Hasp</span>
+      </div>
+      <h2 id="req-title">Agent requested a secret</h2>
+      <div id="req-meta" class="notice-box">Loading request...</div>
+      <form id="req-form" class="form-stack hidden">
+        <div class="field-group">
+          <label class="field-label" for="req-backend">Storage backend</label>
+          <select id="req-backend" class="select">
+            <option value="Local">Local encrypted vault (vault.enc)</option>
+            <option value="Bitwarden">Bitwarden Free (bw:// reference)</option>
+          </select>
+        </div>
+        <div class="field-group" id="req-local-wrap">
+          <label class="field-label" for="req-value">Secret value (never shown to agent)</label>
+          <input type="password" id="req-value" class="input mono" placeholder="Paste secret value" autocomplete="new-password" />
+        </div>
+        <div class="field-group hidden" id="req-bw-wrap">
+          <label class="field-label" for="req-bw-ref">Bitwarden item reference</label>
+          <input type="text" id="req-bw-ref" class="input mono" placeholder="bw://item-name/password or bw://item-name/fields.API_KEY" autocomplete="off" />
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="req-hosts">Allowed hosts (comma-separated)</label>
+          <input type="text" id="req-hosts" class="input mono" placeholder="api.github.com" autocomplete="off" />
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="req-methods">Allowed HTTP methods (optional)</label>
+          <input type="text" id="req-methods" class="input mono" placeholder="GET, POST" autocomplete="off" />
+        </div>
+        <div class="field-group">
+          <label class="field-label" for="req-paths">Allowed URL paths (optional)</label>
+          <input type="text" id="req-paths" class="input mono" placeholder="/v1/**" autocomplete="off" />
+        </div>
+        <label class="checkbox-option">
+          <input type="checkbox" id="req-require-approval" />
+          <span>Require human approval before each blind use</span>
+        </label>
+        <label class="checkbox-option">
+          <input type="checkbox" id="req-allow-raw-approval" />
+          <span>Allow one-time human-approved raw read (break-glass)</span>
+        </label>
+        <p id="req-error" class="form-error hidden" role="alert"></p>
+        <div class="form-actions">
+          <button type="button" class="btn btn-danger-ghost" id="req-decline">Decline</button>
+          <button type="submit" class="btn btn-primary" id="req-submit">Save to Hasp</button>
+        </div>
+      </form>
+      <div id="req-done" class="inline-result hidden" role="status"></div>
+    </div>
   </div>
 
   <!-- Slide-over Drawer -->

@@ -10,10 +10,46 @@ public enum AuditDecision
     Allow,
     DenyScope,
     DenyHost,
+    DenyPath,
     DenyPolicy,
+    DenyApproval,
     DenyRateLimit,
     Error
 }
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum SecretBackend
+{
+    Local,
+    Bitwarden
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum ApprovalStatus
+{
+    Pending,
+    Approved,
+    Denied,
+    Expired
+}
+
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum SecretRequestStatus
+{
+    Pending,
+    Completed,
+    Declined,
+    Expired
+}
+
+public sealed record AuditAnchor(
+    long LastSeq,
+    string LastHash,
+    DateTimeOffset AnchoredAt);
+
+public sealed record TelegramSettings(
+    bool Enabled = false,
+    string? ChatId = null);
 
 public sealed record SecretEntry(
     string Name,
@@ -26,7 +62,13 @@ public sealed record SecretEntry(
     string[] Tags,
     DateTimeOffset CreatedAt,
     DateTimeOffset UpdatedAt,
-    int RotationCount)
+    int RotationCount,
+    SecretBackend Backend = SecretBackend.Local,
+    string? ExternalRef = null,
+    string[]? AllowedMethods = null,
+    string[]? AllowedPaths = null,
+    bool RequireApproval = false,
+    bool AllowApprovalRawRead = false)
 {
     public SecretMetadata ToMetadata() => new(
         Name,
@@ -38,10 +80,16 @@ public sealed record SecretEntry(
         Tags is null ? [] : [.. Tags],
         CreatedAt,
         UpdatedAt,
-        RotationCount);
+        RotationCount,
+        Backend,
+        ExternalRef,
+        AllowedMethods is null ? [] : [.. AllowedMethods],
+        AllowedPaths is null ? [] : [.. AllowedPaths],
+        RequireApproval,
+        AllowApprovalRawRead);
 
     public override string ToString() =>
-        $"SecretEntry {{ Name = {Name}, Value = [REDACTED], Scopes = [{string.Join(", ", Scopes ?? [])}], AllowedHosts = [{string.Join(", ", AllowedHosts ?? [])}], AllowRawRead = {AllowRawRead}, RotationCount = {RotationCount} }}";
+        $"SecretEntry {{ Name = {Name}, Backend = {Backend}, Value = [REDACTED], Scopes = [{string.Join(", ", Scopes ?? [])}], AllowedHosts = [{string.Join(", ", AllowedHosts ?? [])}], AllowRawRead = {AllowRawRead}, RequireApproval = {RequireApproval}, AllowApprovalRawRead = {AllowApprovalRawRead}, RotationCount = {RotationCount} }}";
 }
 
 public sealed record SecretMetadata(
@@ -54,7 +102,13 @@ public sealed record SecretMetadata(
     string[] Tags,
     DateTimeOffset CreatedAt,
     DateTimeOffset UpdatedAt,
-    int RotationCount);
+    int RotationCount,
+    SecretBackend Backend = SecretBackend.Local,
+    string? ExternalRef = null,
+    string[]? AllowedMethods = null,
+    string[]? AllowedPaths = null,
+    bool RequireApproval = false,
+    bool AllowApprovalRawRead = false);
 
 public sealed record AgentProfile(
     string Name,
@@ -66,19 +120,26 @@ public sealed record AgentProfile(
     string TokenHashSha256,
     string TokenPrefix,
     DateTimeOffset CreatedAt,
-    bool Revoked);
+    bool Revoked,
+    string[]? AllowedExecCommands = null);
 
 public sealed record PolicyDocument(
     int Version,
     DateTimeOffset UpdatedAt,
     AgentProfile[] Profiles,
-    string[] DefaultScopes)
+    string[] DefaultScopes,
+    TelegramSettings? Telegram = null,
+    string? PublicBaseUrl = null,
+    int ApprovalTimeoutSeconds = 180)
 {
     public static PolicyDocument CreateDefault() => new(
-        Version: 1,
+        Version: 2,
         UpdatedAt: DateTimeOffset.UtcNow,
         Profiles: [],
-        DefaultScopes: ["shared"]);
+        DefaultScopes: ["shared"],
+        Telegram: new TelegramSettings(Enabled: false, ChatId: null),
+        PublicBaseUrl: null,
+        ApprovalTimeoutSeconds: 180);
 }
 
 public sealed record AuditEvent(
@@ -299,6 +360,85 @@ public static partial class NameValidation
             .Select(static h => h.Trim().ToLowerInvariant())
             .Distinct(StringComparer.Ordinal)
             .OrderBy(static h => h, StringComparer.Ordinal)
+            .ToArray();
+    }
+
+    public static string[] NormalizeAllowedMethods(IEnumerable<string>? methods)
+    {
+        var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"
+        };
+
+        var result = new List<string>();
+        foreach (var raw in methods ?? [])
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                continue;
+            }
+
+            var upper = raw.Trim().ToUpperInvariant();
+            if (!allowed.Contains(upper))
+            {
+                throw new ArgumentException($"Unsupported HTTP method '{raw}' in allowed_methods.");
+            }
+
+            result.Add(upper);
+        }
+
+        return result
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(static m => m, StringComparer.Ordinal)
+            .ToArray();
+    }
+
+    public static string[] NormalizeAllowedPaths(IEnumerable<string>? paths)
+    {
+        var result = new List<string>();
+        foreach (var raw in paths ?? [])
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                continue;
+            }
+
+            var trimmed = raw.Trim();
+            if (!HostPolicy.IsValidPathPattern(trimmed))
+            {
+                throw new ArgumentException($"Invalid path pattern '{raw}' in allowed_paths. Paths must start with '/' and must not contain '..', '\\\\', '%2F', '%5C', '%2E', or '%25'.");
+            }
+
+            result.Add(trimmed);
+        }
+
+        return result
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+    }
+
+    public static string[] NormalizeAllowedExecCommands(IEnumerable<string>? commands)
+    {
+        var result = new List<string>();
+        foreach (var raw in commands ?? [])
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                continue;
+            }
+
+            var trimmed = raw.Trim();
+            if (trimmed.Contains('\0') || trimmed.Contains('/') || trimmed.Contains('\\'))
+            {
+                throw new ArgumentException($"Allowed exec command '{raw}' must be an executable basename without path separators.");
+            }
+
+            result.Add(trimmed);
+        }
+
+        return result
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(static c => c, StringComparer.OrdinalIgnoreCase)
             .ToArray();
     }
 }

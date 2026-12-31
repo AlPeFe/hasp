@@ -8,13 +8,15 @@ return await DaemonEntrypoint.RunAsync(args);
 
 public static class DaemonEntrypoint
 {
-    public const string Version = "0.1.0";
+    public const string Version = "0.2.0";
 
     public static async Task<int> RunAsync(string[] args)
     {
+        var nonDumpable = ProcessHardening.TryDisableProcessDumping();
         string? vaultDir = null;
         string? socketPath = null;
         string? uiListen = null;
+        string? publicUrl = Environment.GetEnvironmentVariable("HASP_PUBLIC_URL");
         var allowNonLoopback = false;
         var usePassphrase = false;
         string? adminToken = Environment.GetEnvironmentVariable("HASP_ADMIN_TOKEN");
@@ -62,6 +64,16 @@ public static class DaemonEntrypoint
                     }
 
                     uiListen = args[++i];
+                    break;
+
+                case "--public-url":
+                    if (i + 1 >= args.Length)
+                    {
+                        Console.Error.WriteLine("Error: --public-url requires an http:// or https:// base URL.");
+                        return 1;
+                    }
+
+                    publicUrl = args[++i];
                     break;
 
                 case "--unsafe-allow-non-loopback":
@@ -145,8 +157,29 @@ public static class DaemonEntrypoint
         using (vault)
         {
             var policy = PolicyEngine.LoadOrCreate(vaultDir);
-            var audit = AgenticAuditLog.OpenInDirectory(vaultDir);
-            var broker = new BrokerService(vault, policy, audit);
+            if (!string.IsNullOrWhiteSpace(publicUrl))
+            {
+                policy.UpdatePublicBaseUrl(publicUrl);
+            }
+
+            var audit = AgenticAuditLog.OpenAnchored(vaultDir, vault);
+            var bwResolver = new BitwardenSecretResolver(vault);
+            var approvals = new ApprovalCoordinator();
+            var secretRequests = new SecretRequestCoordinator();
+
+            await using var telegram = new TelegramNotifier(vault, policy, approvals, audit);
+            approvals.SetNotifier(telegram);
+            telegram.StartPollingIfNeeded();
+
+            string? resolvedUiBaseUrl = null;
+            var broker = new BrokerService(
+                vault,
+                policy,
+                audit,
+                secretResolver: bwResolver,
+                approvals: approvals,
+                secretRequests: secretRequests,
+                baseUrlProvider: () => resolvedUiBaseUrl);
 
             var generatedAdminToken = false;
             if (string.IsNullOrWhiteSpace(adminToken))
@@ -209,10 +242,18 @@ public static class DaemonEntrypoint
                             ListenAddress: uiListen!,
                             AllowNonLoopback: allowNonLoopback,
                             AdminToken: adminToken,
-                            Version: Version),
+                            Version: Version,
+                            PublicBaseUrl: policy.GetPublicBaseUrl(),
+                            EnableRemoteBroker: true,
+                            BrokerDispatcher: broker,
+                            BitwardenResolver: bwResolver,
+                            Approvals: approvals,
+                            SecretRequests: secretRequests,
+                            TelegramNotifier: telegram),
                         shutdownCts.Token).ConfigureAwait(false);
 
-                    Console.Error.WriteLine($"Web UI listening on {webServer.ListenUrl}");
+                    resolvedUiBaseUrl = webServer.ListenUrl;
+                    Console.Error.WriteLine($"Web UI + Remote Broker RPC listening on {webServer.ListenUrl} (PR_SET_DUMPABLE={(nonDumpable ? "0" : "default")})");
                     if (generatedAdminToken)
                     {
                         Console.Error.WriteLine($"Ephemeral admin token (set HASP_ADMIN_TOKEN to configure): {webServer.AdminToken}");
@@ -294,7 +335,8 @@ public static class DaemonEntrypoint
             Options:
               --dir <path>                 Vault directory (default: $HASP_DIR or ~/.hasp)
               --socket <path>              Unix domain socket path (default: $HASP_SOCKET or /run/hasp/hasp.sock)
-              --ui-listen <host:port>      Enable local admin Web UI (loopback only by default, e.g. 127.0.0.1:8443)
+              --ui-listen <host:port>      Enable Web UI + remote agent RPC (loopback only by default, e.g. 127.0.0.1:8443)
+              --public-url <url>           Public base URL for one-time request links (e.g. https://hasp.alpefe.me)
               --unsafe-allow-non-loopback  Allow binding --ui-listen to a non-loopback address (NOT recommended)
               --passphrase                 Unlock passphrase-protected vault (reads HASP_PASSPHRASE or TTY)
               -v, --version                Print version
@@ -304,7 +346,9 @@ public static class DaemonEntrypoint
               HASP_DIR                     Default vault directory
               HASP_SOCKET                  Default Unix socket path
               HASP_ADMIN_TOKEN             Admin bearer token for Web UI and admin IPC methods
+              HASP_PUBLIC_URL              Public base URL (e.g. behind Cloudflare Tunnel)
               HASP_PASSPHRASE              Passphrase for passphrase-protected vaults
+              BW_SESSION                   Optional Bitwarden CLI session token (or store encrypted in vault.enc)
             """);
     }
 }

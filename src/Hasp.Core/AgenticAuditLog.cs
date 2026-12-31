@@ -13,25 +13,44 @@ public sealed class AgenticAuditLog
     public const string GenesisHash = "0000000000000000000000000000000000000000000000000000000000000000";
 
     private readonly Lock _sync = new();
+    private readonly Action<long, string>? _anchorCallback;
+    private readonly Func<AuditAnchor?>? _anchorProvider;
     private long _lastSeq;
     private string _lastHash = GenesisHash;
     private long _knownFileLength = -1;
 
     public string AuditFilePath { get; }
 
-    public AgenticAuditLog(string auditFilePath)
+    public AgenticAuditLog(
+        string auditFilePath,
+        Action<long, string>? anchorCallback = null,
+        Func<AuditAnchor?>? anchorProvider = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(auditFilePath);
         AuditFilePath = Path.GetFullPath(auditFilePath);
+        _anchorCallback = anchorCallback;
+        _anchorProvider = anchorProvider;
         SyncTailLocked();
     }
 
-    public static AgenticAuditLog OpenInDirectory(string directory)
+    public static AgenticAuditLog OpenInDirectory(
+        string directory,
+        Action<long, string>? anchorCallback = null,
+        Func<AuditAnchor?>? anchorProvider = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(directory);
         var fullDir = Path.GetFullPath(directory);
         HaspFileIo.EnsurePrivateDirectory(fullDir);
-        return new AgenticAuditLog(Path.Combine(fullDir, DefaultAuditFileName));
+        return new AgenticAuditLog(Path.Combine(fullDir, DefaultAuditFileName), anchorCallback, anchorProvider);
+    }
+
+    public static AgenticAuditLog OpenAnchored(string directory, VaultStore vault)
+    {
+        ArgumentNullException.ThrowIfNull(vault);
+        return OpenInDirectory(
+            directory,
+            anchorCallback: (seq, hash) => vault.SetAuditAnchor(seq, hash),
+            anchorProvider: () => vault.GetAuditAnchor());
     }
 
     public AuditEvent Append(
@@ -79,20 +98,33 @@ public sealed class AgenticAuditLog
             _lastSeq = seq;
             _lastHash = entryHash;
             _knownFileLength = new FileInfo(AuditFilePath).Length;
+            _anchorCallback?.Invoke(seq, entryHash);
             return completed;
         }
     }
 
     /// <summary>
-    /// Verifies the full SHA-256 hash chain across every line in <c>audit.jsonl</c>.
+    /// Verifies the full SHA-256 hash chain across every line in <c>audit.jsonl</c>, plus optional
+    /// vault-stored anchor verification to detect whole-file deletion, truncation, or rebuilds.
     /// Reports the exact first broken sequence number on any modification, deletion, insertion, or reordering.
     /// </summary>
-    public AuditVerificationResult VerifyChain()
+    public AuditVerificationResult VerifyChain(AuditAnchor? expectedAnchor = null)
     {
+        var anchor = expectedAnchor ?? _anchorProvider?.Invoke();
+
         lock (_sync)
         {
             if (!File.Exists(AuditFilePath))
             {
+                if (anchor is not null && anchor.LastSeq > 0)
+                {
+                    return new AuditVerificationResult(
+                        IsValid: false,
+                        TotalEvents: 0,
+                        FirstBrokenSeq: 1,
+                        ErrorMessage: $"Audit log is missing, but vault anchor expects at least sequence {anchor.LastSeq}.");
+                }
+
                 return new AuditVerificationResult(true, 0, null, null);
             }
 
@@ -100,6 +132,7 @@ public sealed class AgenticAuditLog
             long expectedSeq = 1;
             var expectedPrevHash = GenesisHash;
             long count = 0;
+            string? observedAnchorHash = null;
 
             foreach (var rawLine in lines)
             {
@@ -107,6 +140,15 @@ public sealed class AgenticAuditLog
                 {
                     if (lines.Length == 1)
                     {
+                        if (anchor is not null && anchor.LastSeq > 0)
+                        {
+                            return new AuditVerificationResult(
+                                IsValid: false,
+                                TotalEvents: 0,
+                                FirstBrokenSeq: 1,
+                                ErrorMessage: $"Audit log was emptied, but vault anchor expects at least sequence {anchor.LastSeq}.");
+                        }
+
                         return new AuditVerificationResult(true, 0, null, null);
                     }
 
@@ -168,9 +210,35 @@ public sealed class AgenticAuditLog
                         ErrorMessage: $"Entry hash mismatch (tampered payload) at sequence {ev.Seq}.");
                 }
 
+                if (anchor is not null && ev.Seq == anchor.LastSeq)
+                {
+                    observedAnchorHash = ev.EntryHash;
+                }
+
                 expectedPrevHash = ev.EntryHash;
                 expectedSeq++;
                 count++;
+            }
+
+            if (anchor is not null && anchor.LastSeq > 0)
+            {
+                if (count < anchor.LastSeq)
+                {
+                    return new AuditVerificationResult(
+                        IsValid: false,
+                        TotalEvents: count,
+                        FirstBrokenSeq: count + 1,
+                        ErrorMessage: $"Audit log truncated: has {count} entries, but vault anchor expects at least sequence {anchor.LastSeq}.");
+                }
+
+                if (observedAnchorHash is null || !VaultCrypto.FixedTimeEqualsUtf8(observedAnchorHash, anchor.LastHash))
+                {
+                    return new AuditVerificationResult(
+                        IsValid: false,
+                        TotalEvents: count,
+                        FirstBrokenSeq: anchor.LastSeq,
+                        ErrorMessage: $"Audit log rebuilt or tampered: entry at anchored sequence {anchor.LastSeq} does not match vault anchor hash.");
+                }
             }
 
             return new AuditVerificationResult(true, count, null, null);
@@ -261,9 +329,9 @@ public sealed class AgenticAuditLog
             var agentEvents = group.ToList();
             long total = agentEvents.Count;
             long allowed = agentEvents.Count(static e => e.Decision == AuditDecision.Allow);
-            long denyHost = agentEvents.Count(static e => e.Decision == AuditDecision.DenyHost);
+            long denyHost = agentEvents.Count(static e => e.Decision is AuditDecision.DenyHost or AuditDecision.DenyPath);
             long denyScope = agentEvents.Count(static e => e.Decision == AuditDecision.DenyScope);
-            long denyPolicy = agentEvents.Count(static e => e.Decision == AuditDecision.DenyPolicy);
+            long denyPolicy = agentEvents.Count(static e => e.Decision is AuditDecision.DenyPolicy or AuditDecision.DenyApproval);
             long denyRate = agentEvents.Count(static e => e.Decision == AuditDecision.DenyRateLimit);
             long errors = agentEvents.Count(static e => e.Decision == AuditDecision.Error);
             long denied = denyHost + denyScope + denyPolicy + denyRate;
@@ -351,7 +419,9 @@ public sealed class AgenticAuditLog
             TotalAllowed: events.Count(static e => e.Decision == AuditDecision.Allow),
             TotalDenied: events.Count(static e => e.Decision is AuditDecision.DenyScope
                 or AuditDecision.DenyHost
+                or AuditDecision.DenyPath
                 or AuditDecision.DenyPolicy
+                or AuditDecision.DenyApproval
                 or AuditDecision.DenyRateLimit),
             TotalRedactions: events.Sum(static e => (long)e.RedactionsCount),
             ChainValid: verification.IsValid,

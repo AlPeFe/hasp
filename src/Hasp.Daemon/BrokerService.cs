@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using Hasp.Core;
 
@@ -25,7 +26,7 @@ public sealed record BrokerResult<T>(
 /// profiles, <see cref="HostPolicy"/> exfiltration defenses, <see cref="SecretRedactor"/> output
 /// scrubbing, and tamper-evident <see cref="AgenticAuditLog"/> recording.
 /// </summary>
-public sealed partial class BrokerService
+public sealed partial class BrokerService : IBrokerRpcDispatcher
 {
     private static readonly HashSet<string> AllowedHttpMethods = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -39,7 +40,10 @@ public sealed partial class BrokerService
         "HASP_ADMIN_TOKEN",
         "HASP_PASSPHRASE",
         "HASP_EXPORT_PASSPHRASE",
-        "HASP_IMPORT_PASSPHRASE"
+        "HASP_IMPORT_PASSPHRASE",
+        "BW_SESSION",
+        "HASP_CF_ACCESS_CLIENT_SECRET",
+        "CF_ACCESS_CLIENT_SECRET"
     ];
 
     [GeneratedRegex(@"\{\{secret:([a-zA-Z0-9][a-zA-Z0-9._-]{0,127})\}\}", RegexOptions.CultureInvariant)]
@@ -51,6 +55,10 @@ public sealed partial class BrokerService
     private readonly VaultStore _vault;
     private readonly PolicyEngine _policy;
     private readonly AgenticAuditLog _audit;
+    private readonly ISecretValueResolver _secretResolver;
+    private readonly ApprovalCoordinator? _approvals;
+    private readonly SecretRequestCoordinator? _secretRequests;
+    private readonly Func<string?>? _baseUrlProvider;
     private readonly Func<string, CancellationToken, Task<IPAddress[]>>? _dnsResolver;
     private readonly Func<HostValidationResult, HttpMessageHandler>? _httpHandlerFactory;
 
@@ -59,14 +67,128 @@ public sealed partial class BrokerService
         PolicyEngine policy,
         AgenticAuditLog audit,
         Func<string, CancellationToken, Task<IPAddress[]>>? dnsResolver = null,
-        Func<HostValidationResult, HttpMessageHandler>? httpHandlerFactory = null)
+        Func<HostValidationResult, HttpMessageHandler>? httpHandlerFactory = null,
+        ISecretValueResolver? secretResolver = null,
+        ApprovalCoordinator? approvals = null,
+        SecretRequestCoordinator? secretRequests = null,
+        Func<string?>? baseUrlProvider = null)
     {
         _vault = vault ?? throw new ArgumentNullException(nameof(vault));
         _policy = policy ?? throw new ArgumentNullException(nameof(policy));
         _audit = audit ?? throw new ArgumentNullException(nameof(audit));
         _dnsResolver = dnsResolver;
         _httpHandlerFactory = httpHandlerFactory;
+        _secretResolver = secretResolver ?? new BitwardenSecretResolver(vault);
+        _approvals = approvals;
+        _secretRequests = secretRequests;
+        _baseUrlProvider = baseUrlProvider;
     }
+
+    public async Task<BrokerRpcResponse> DispatchAgentRpcAsync(
+        string? requestId,
+        string? agentToken,
+        string method,
+        JsonElement? parameters,
+        string? remoteCallerContext = null,
+        CancellationToken cancellationToken = default)
+    {
+        var m = (method ?? string.Empty).Trim().ToLowerInvariant();
+        try
+        {
+            switch (m)
+            {
+                case "ping":
+                    return new BrokerRpcResponse(requestId, true, new { status = "ok", server = "haspd" });
+
+                case "list":
+                {
+                    var p = parameters.HasValue && parameters.Value.ValueKind == JsonValueKind.Object
+                        ? parameters.Value.Deserialize<BrokerListRequest>(HaspJson.Compact)
+                        : null;
+                    return ToRpcResponse(requestId, List(agentToken, p));
+                }
+
+                case "http":
+                {
+                    var p = parameters.HasValue && parameters.Value.ValueKind == JsonValueKind.Object
+                        ? parameters.Value.Deserialize<BrokerHttpRequest>(HaspJson.Compact)
+                        : null;
+                    if (p is null)
+                    {
+                        return new BrokerRpcResponse(requestId, false, Error: new BrokerRpcError("invalid_request", "Missing http params."));
+                    }
+
+                    return ToRpcResponse(requestId, await HttpAsync(agentToken, p, cancellationToken).ConfigureAwait(false));
+                }
+
+                case "exec":
+                {
+                    var p = parameters.HasValue && parameters.Value.ValueKind == JsonValueKind.Object
+                        ? parameters.Value.Deserialize<BrokerExecRequest>(HaspJson.Compact)
+                        : null;
+                    if (p is null)
+                    {
+                        return new BrokerRpcResponse(requestId, false, Error: new BrokerRpcError("invalid_request", "Missing exec params."));
+                    }
+
+                    return ToRpcResponse(requestId, await ExecAsync(agentToken, p, cancellationToken).ConfigureAwait(false));
+                }
+
+                case "get":
+                {
+                    var p = parameters.HasValue && parameters.Value.ValueKind == JsonValueKind.Object
+                        ? parameters.Value.Deserialize<BrokerGetRequest>(HaspJson.Compact)
+                        : null;
+                    if (p is null)
+                    {
+                        return new BrokerRpcResponse(requestId, false, Error: new BrokerRpcError("invalid_request", "Missing get params."));
+                    }
+
+                    return ToRpcResponse(requestId, await GetAsync(agentToken, p, cancellationToken).ConfigureAwait(false));
+                }
+
+                case "request_secret":
+                {
+                    var p = parameters.HasValue && parameters.Value.ValueKind == JsonValueKind.Object
+                        ? parameters.Value.Deserialize<BrokerRequestSecretRequest>(HaspJson.Compact)
+                        : null;
+                    if (p is null)
+                    {
+                        return new BrokerRpcResponse(requestId, false, Error: new BrokerRpcError("invalid_request", "Missing request_secret params."));
+                    }
+
+                    return ToRpcResponse(requestId, RequestSecret(agentToken, p));
+                }
+
+                case "audit_summary":
+                {
+                    var p = parameters.HasValue && parameters.Value.ValueKind == JsonValueKind.Object
+                        ? parameters.Value.Deserialize<BrokerAuditSummaryRequest>(HaspJson.Compact)
+                        : null;
+                    return ToRpcResponse(requestId, AuditSummary(agentToken, p, isAdmin: false));
+                }
+
+                default:
+                    return new BrokerRpcResponse(
+                        requestId,
+                        false,
+                        Error: new BrokerRpcError("unknown_method", $"Method '{method}' is not allowed on the agent broker endpoint."));
+            }
+        }
+        catch (ArgumentException ex)
+        {
+            return new BrokerRpcResponse(requestId, false, Error: new BrokerRpcError("invalid_request", ex.Message, AuditDecision.Error));
+        }
+        catch (JsonException ex)
+        {
+            return new BrokerRpcResponse(requestId, false, Error: new BrokerRpcError("invalid_request", $"Invalid parameters: {ex.Message}", AuditDecision.Error));
+        }
+    }
+
+    private static BrokerRpcResponse ToRpcResponse<T>(string? id, BrokerResult<T> result) =>
+        result.Ok
+            ? new BrokerRpcResponse(id, true, result.Value)
+            : new BrokerRpcResponse(id, false, Error: new BrokerRpcError(result.ErrorCode ?? "error", result.ErrorMessage ?? "Request failed.", result.Decision));
 
     public BrokerResult<IReadOnlyList<SecretMetadata>> List(string? token, BrokerListRequest? request = null)
     {
@@ -176,8 +298,9 @@ public sealed partial class BrokerService
         var urlForValidation = SecretPlaceholderRegex().Replace(request.Url.Trim(), "hasp-placeholder");
         var safeHostForLog = TryExtractHostPort(urlForValidation);
 
-        var resolvedSecrets = new Dictionary<string, SecretEntry>(StringComparer.Ordinal);
+        var resolvedSecrets = new Dictionary<string, string>(StringComparer.Ordinal);
         HostValidationResult? validatedHost = null;
+        var targetPathForLog = TryExtractPath(urlForValidation);
 
         if (referencedNames.Count > 0)
         {
@@ -241,8 +364,99 @@ public sealed partial class BrokerService
                         AuditDecision.DenyHost);
                 }
 
+                var (methodPathOk, methodPathDeny) = HostPolicy.ValidateMethodAndPath(
+                    urlForValidation,
+                    methodText,
+                    entry.AllowedMethods,
+                    entry.AllowedPaths);
+
+                if (!methodPathOk)
+                {
+                    _audit.Append(
+                        profile!.Name,
+                        "http",
+                        AuditDecision.DenyPath,
+                        secretName: secretName,
+                        targetHost: safeHostForLog,
+                        durationMs: sw.ElapsedMilliseconds,
+                        note: methodPathDeny);
+                    return BrokerResult<BrokerHttpResponse>.Fail(
+                        "path_denied",
+                        methodPathDeny ?? $"HTTP method/path denied for secret '{secretName}'.",
+                        AuditDecision.DenyPath);
+                }
+
+                if (entry.RequireApproval)
+                {
+                    if (_approvals is null)
+                    {
+                        _audit.Append(
+                            profile!.Name,
+                            "http",
+                            AuditDecision.DenyApproval,
+                            secretName: secretName,
+                            targetHost: safeHostForLog,
+                            durationMs: sw.ElapsedMilliseconds,
+                            note: "Secret requires human approval, but approval coordinator is not enabled.");
+                        return BrokerResult<BrokerHttpResponse>.Fail(
+                            "approval_unavailable",
+                            $"Secret '{secretName}' requires human approval, which is not enabled in this mode.",
+                            AuditDecision.DenyApproval);
+                    }
+
+                    var approvalTimeout = TimeSpan.FromSeconds(_policy.GetApprovalTimeoutSeconds());
+                    var (approved, aprRecord) = await _approvals.RequestApprovalAsync(
+                        agentProfile: profile!.Name,
+                        action: "http",
+                        secretName: secretName,
+                        targetHost: safeHostForLog,
+                        httpMethod: methodText,
+                        targetPath: targetPathForLog,
+                        reason: null,
+                        isRawRead: false,
+                        timeout: approvalTimeout,
+                        cancellationToken: cancellationToken).ConfigureAwait(false);
+
+                    if (!approved)
+                    {
+                        _audit.Append(
+                            profile.Name,
+                            "http",
+                            AuditDecision.DenyApproval,
+                            secretName: secretName,
+                            targetHost: safeHostForLog,
+                            durationMs: sw.ElapsedMilliseconds,
+                            note: $"Human approval {aprRecord.Status} (id={aprRecord.Id}, by={aprRecord.DecidedBy ?? "none"}).");
+                        return BrokerResult<BrokerHttpResponse>.Fail(
+                            "approval_denied",
+                            $"Human approval {aprRecord.Status.ToString().ToLowerInvariant()} for secret '{secretName}'.",
+                            AuditDecision.DenyApproval);
+                    }
+                }
+
+                string resolvedValue;
+                try
+                {
+                    resolvedValue = await _secretResolver.ResolveAsync(entry, cancellationToken).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _audit.Append(
+                        profile!.Name,
+                        "http",
+                        AuditDecision.Error,
+                        secretName: secretName,
+                        targetHost: safeHostForLog,
+                        durationMs: sw.ElapsedMilliseconds,
+                        note: $"Backend resolution failed ({entry.Backend}): {ex.Message}");
+                    return BrokerResult<BrokerHttpResponse>.Fail(
+                        "backend_error",
+                        $"Failed to resolve secret '{secretName}' from {entry.Backend}: {ex.Message}",
+                        AuditDecision.Error);
+                }
+
                 validatedHost ??= hostCheck;
-                resolvedSecrets[secretName] = entry;
+                resolvedSecrets[secretName] = resolvedValue;
             }
         }
         else
@@ -272,7 +486,7 @@ public sealed partial class BrokerService
             ? $"{validatedHost.NormalizedHost}:{validatedHost.Port.Value}"
             : validatedHost.NormalizedHost ?? safeHostForLog;
 
-        var redactor = new SecretRedactor(_vault.GetAllSecretValues());
+        var redactor = BuildRedactor(resolvedSecrets.Values);
         var timeoutSeconds = Math.Clamp(
             request.TimeoutSeconds ?? IpcProtocol.DefaultHttpTimeoutSeconds,
             1,
@@ -475,6 +689,16 @@ public sealed partial class BrokerService
             return BrokerResult<BrokerExecResponse>.Fail("invalid_request", "A valid command executable is required.", AuditDecision.Error);
         }
 
+        if (!_policy.IsExecCommandAllowed(profile!, request.Command))
+        {
+            var cmdBase = Path.GetFileName(request.Command.Trim());
+            _audit.Append(profile!.Name, "exec", AuditDecision.DenyPolicy, durationMs: sw.ElapsedMilliseconds, note: $"Command '{cmdBase}' not in profile allowedExecCommands.");
+            return BrokerResult<BrokerExecResponse>.Fail(
+                "policy_denied",
+                $"Command '{cmdBase}' is not in profile '{profile.Name}' allowedExecCommands.",
+                AuditDecision.DenyPolicy);
+        }
+
         var args = request.Args ?? [];
         foreach (var arg in args)
         {
@@ -502,7 +726,7 @@ public sealed partial class BrokerService
             .Distinct(StringComparer.Ordinal)
             .ToArray();
 
-        var resolvedSecrets = new List<SecretEntry>(requestedSecrets.Length);
+        var resolvedSecrets = new List<(SecretEntry Entry, string Value)>(requestedSecrets.Length);
         foreach (var secretName in requestedSecrets)
         {
             var entry = _vault.GetSecret(secretName);
@@ -522,11 +746,50 @@ public sealed partial class BrokerService
                     secretDecision);
             }
 
-            resolvedSecrets.Add(entry);
+            if (entry.RequireApproval)
+            {
+                if (_approvals is null)
+                {
+                    _audit.Append(profile!.Name, "exec", AuditDecision.DenyApproval, secretName: secretName, durationMs: sw.ElapsedMilliseconds, note: "Secret requires human approval for exec.");
+                    return BrokerResult<BrokerExecResponse>.Fail("approval_unavailable", $"Secret '{secretName}' requires human approval.", AuditDecision.DenyApproval);
+                }
+
+                var approvalTimeout = TimeSpan.FromSeconds(_policy.GetApprovalTimeoutSeconds());
+                var (approved, aprRecord) = await _approvals.RequestApprovalAsync(
+                    agentProfile: profile!.Name,
+                    action: "exec",
+                    secretName: secretName,
+                    targetHost: Path.GetFileName(request.Command),
+                    httpMethod: null,
+                    targetPath: null,
+                    reason: $"exec {Path.GetFileName(request.Command)}",
+                    isRawRead: false,
+                    timeout: approvalTimeout,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+
+                if (!approved)
+                {
+                    _audit.Append(profile.Name, "exec", AuditDecision.DenyApproval, secretName: secretName, durationMs: sw.ElapsedMilliseconds, note: $"Human approval {aprRecord.Status} (id={aprRecord.Id}).");
+                    return BrokerResult<BrokerExecResponse>.Fail("approval_denied", $"Human approval {aprRecord.Status.ToString().ToLowerInvariant()} for secret '{secretName}'.", AuditDecision.DenyApproval);
+                }
+            }
+
+            string resolvedValue;
+            try
+            {
+                resolvedValue = await _secretResolver.ResolveAsync(entry, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _audit.Append(profile!.Name, "exec", AuditDecision.Error, secretName: secretName, durationMs: sw.ElapsedMilliseconds, note: $"Backend resolution failed ({entry.Backend}): {ex.Message}");
+                return BrokerResult<BrokerExecResponse>.Fail("backend_error", $"Failed to resolve secret '{secretName}' from {entry.Backend}: {ex.Message}", AuditDecision.Error);
+            }
+
+            resolvedSecrets.Add((entry, resolvedValue));
         }
 
         var secretNamesLabel = requestedSecrets.Length == 0 ? null : string.Join(",", requestedSecrets);
-        var redactor = new SecretRedactor(_vault.GetAllSecretValues());
+        var redactor = BuildRedactor(resolvedSecrets.Select(static s => s.Value));
         var timeoutSeconds = Math.Clamp(
             request.TimeoutSeconds ?? IpcProtocol.DefaultExecTimeoutSeconds,
             1,
@@ -560,12 +823,12 @@ public sealed partial class BrokerService
         }
 
         // Inject allowed secrets strictly as environment variables (never argv).
-        foreach (var entry in resolvedSecrets)
+        foreach (var (entry, resolvedVal) in resolvedSecrets)
         {
             var envVar = !string.IsNullOrWhiteSpace(entry.EnvVarName)
                 ? entry.EnvVarName
                 : VaultExporter.ToEnvVarName(entry.Name);
-            psi.Environment[envVar] = entry.Value;
+            psi.Environment[envVar] = resolvedVal;
         }
 
         try
@@ -656,7 +919,13 @@ public sealed partial class BrokerService
         }
     }
 
-    public BrokerResult<BrokerGetResponse> Get(string? token, BrokerGetRequest request)
+    public BrokerResult<BrokerGetResponse> Get(string? token, BrokerGetRequest request) =>
+        GetAsync(token, request, CancellationToken.None).GetAwaiter().GetResult();
+
+    public async Task<BrokerResult<BrokerGetResponse>> GetAsync(
+        string? token,
+        BrokerGetRequest request,
+        CancellationToken cancellationToken = default)
     {
         var sw = Stopwatch.StartNew();
         if (!TryAuthenticateAndRateLimit(token, "get", out var profile, out var authError))
@@ -687,35 +956,197 @@ public sealed partial class BrokerService
                 missingDecision);
         }
 
-        var decision = _policy.AuthorizeSecretAccess(profile!, entry.ToMetadata(), "get");
-        if (decision != AuditDecision.Allow)
+        // Scope isolation always precedes raw-read and approval checks.
+        if (!_policy.HasScopeAccess(profile!, entry.ToMetadata()))
         {
             _audit.Append(
                 profile!.Name,
                 "get",
-                decision,
+                AuditDecision.DenyScope,
                 secretName: entry.Name,
                 durationMs: sw.ElapsedMilliseconds,
-                note: decision == AuditDecision.DenyScope
-                    ? "Secret is outside profile scopes."
-                    : "Raw secret read requires both profile.allowRawRead and secret.allowRawRead.");
+                note: "Secret is outside profile scopes.");
             return BrokerResult<BrokerGetResponse>.Fail(
-                decision == AuditDecision.DenyScope ? "scope_denied" : "policy_denied",
-                decision == AuditDecision.DenyScope
-                    ? $"Secret '{entry.Name}' is outside scopes for profile '{profile.Name}'."
-                    : $"Raw read denied for secret '{entry.Name}' (requires both profile and secret allowRawRead=true).",
-                decision);
+                "scope_denied",
+                $"Secret '{entry.Name}' is outside scopes for profile '{profile.Name}'.",
+                AuditDecision.DenyScope);
+        }
+
+        var directAllowed = profile!.AllowRawRead && entry.AllowRawRead;
+        var approvedByHuman = false;
+        string? approvalId = null;
+
+        if (!directAllowed)
+        {
+            if (entry.AllowApprovalRawRead && _approvals is not null)
+            {
+                var approvalTimeout = TimeSpan.FromSeconds(_policy.GetApprovalTimeoutSeconds());
+                var (approved, aprRecord) = await _approvals.RequestApprovalAsync(
+                    agentProfile: profile.Name,
+                    action: "get",
+                    secretName: entry.Name,
+                    targetHost: null,
+                    httpMethod: null,
+                    targetPath: null,
+                    reason: request.Reason,
+                    isRawRead: true,
+                    timeout: approvalTimeout,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+
+                if (!approved)
+                {
+                    _audit.Append(
+                        profile.Name,
+                        "get",
+                        AuditDecision.DenyApproval,
+                        secretName: entry.Name,
+                        durationMs: sw.ElapsedMilliseconds,
+                        note: $"One-time raw secret read {aprRecord.Status} (id={aprRecord.Id}, by={aprRecord.DecidedBy ?? "none"}).");
+                    return BrokerResult<BrokerGetResponse>.Fail(
+                        "approval_denied",
+                        $"Human approval {aprRecord.Status.ToString().ToLowerInvariant()} for raw read of '{entry.Name}'.",
+                        AuditDecision.DenyApproval);
+                }
+
+                approvedByHuman = true;
+                approvalId = aprRecord.Id;
+            }
+            else
+            {
+                _audit.Append(
+                    profile.Name,
+                    "get",
+                    AuditDecision.DenyPolicy,
+                    secretName: entry.Name,
+                    durationMs: sw.ElapsedMilliseconds,
+                    note: "Raw secret read requires both profile.allowRawRead and secret.allowRawRead (or secret.allowApprovalRawRead with approval coordinator).");
+                return BrokerResult<BrokerGetResponse>.Fail(
+                    "policy_denied",
+                    $"Raw read denied for secret '{entry.Name}' (requires both profile and secret allowRawRead=true, or human approval enabled).",
+                    AuditDecision.DenyPolicy);
+            }
+        }
+
+        string resolvedValue;
+        try
+        {
+            resolvedValue = await _secretResolver.ResolveAsync(entry, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _audit.Append(
+                profile.Name,
+                "get",
+                AuditDecision.Error,
+                secretName: entry.Name,
+                durationMs: sw.ElapsedMilliseconds,
+                note: $"Backend resolution failed ({entry.Backend}): {ex.Message}");
+            return BrokerResult<BrokerGetResponse>.Fail(
+                "backend_error",
+                $"Failed to resolve secret '{entry.Name}' from {entry.Backend}: {ex.Message}",
+                AuditDecision.Error);
         }
 
         _audit.Append(
-            profile!.Name,
+            profile.Name,
             "get",
             AuditDecision.Allow,
             secretName: entry.Name,
             durationMs: sw.ElapsedMilliseconds,
-            note: "Explicit opt-in raw secret read.");
+            note: approvedByHuman
+                ? $"Approved one-time break-glass raw secret read (id={approvalId})."
+                : "Explicit opt-in raw secret read.");
 
-        return BrokerResult<BrokerGetResponse>.Success(new BrokerGetResponse(entry.Name, entry.Value));
+        return BrokerResult<BrokerGetResponse>.Success(new BrokerGetResponse(entry.Name, resolvedValue));
+    }
+
+    public BrokerResult<BrokerRequestSecretResponse> RequestSecret(
+        string? token,
+        BrokerRequestSecretRequest request)
+    {
+        var sw = Stopwatch.StartNew();
+        if (!TryAuthenticateAndRateLimit(token, "request_secret", out var profile, out var authError))
+        {
+            return BrokerResult<BrokerRequestSecretResponse>.Fail(authError!.Code, authError.Message, authError.Decision);
+        }
+
+        if (_secretRequests is null)
+        {
+            _audit.Append(profile!.Name, "request_secret", AuditDecision.Error, durationMs: sw.ElapsedMilliseconds, note: "Secret request coordinator unavailable.");
+            return BrokerResult<BrokerRequestSecretResponse>.Fail("unavailable", "hasp_request_secret requires haspd with Web UI enabled.", AuditDecision.Error);
+        }
+
+        if (request is null || string.IsNullOrWhiteSpace(request.Name))
+        {
+            return BrokerResult<BrokerRequestSecretResponse>.Fail("invalid_request", "Secret name is required.", AuditDecision.Error);
+        }
+
+        string validName;
+        try
+        {
+            validName = NameValidation.ValidateSecretName(request.Name.Trim());
+        }
+        catch (ArgumentException ex)
+        {
+            return BrokerResult<BrokerRequestSecretResponse>.Fail("invalid_request", ex.Message, AuditDecision.Error);
+        }
+
+        if (!request.ReplaceExisting && _vault.GetMetadata(validName) is not null)
+        {
+            _audit.Append(profile!.Name, "request_secret", AuditDecision.DenyPolicy, secretName: validName, durationMs: sw.ElapsedMilliseconds, note: "Secret already exists and replaceExisting=false.");
+            return BrokerResult<BrokerRequestSecretResponse>.Fail(
+                "already_exists",
+                $"Secret '{validName}' already exists in Hasp. Use it by handle or pass replaceExisting=true to request a rotation.",
+                AuditDecision.DenyPolicy);
+        }
+
+        var profileScopeSet = new HashSet<string>(profile!.Scopes, StringComparer.OrdinalIgnoreCase);
+        var requestedScopes = (request.Scopes ?? [])
+            .Where(s => !string.IsNullOrWhiteSpace(s) && profileScopeSet.Contains(s.Trim()))
+            .ToArray();
+        if (requestedScopes.Length == 0)
+        {
+            requestedScopes = [profile.Scopes[0]];
+        }
+
+        SecretRequestSession session;
+        try
+        {
+            session = _secretRequests.CreateRequest(
+                agentProfile: profile.Name,
+                secretName: validName,
+                reason: request.Reason,
+                description: request.Description,
+                scopes: requestedScopes,
+                allowedHosts: request.AllowedHosts,
+                allowedMethods: request.AllowedMethods,
+                allowedPaths: request.AllowedPaths,
+                envVarName: request.EnvVarName,
+                replaceExisting: request.ReplaceExisting);
+        }
+        catch (ArgumentException ex)
+        {
+            return BrokerResult<BrokerRequestSecretResponse>.Fail("invalid_request", ex.Message, AuditDecision.Error);
+        }
+
+        var baseUrl = (_policy.GetPublicBaseUrl() ?? _baseUrlProvider?.Invoke() ?? "http://127.0.0.1:8443").TrimEnd('/');
+        var requestUrl = $"{baseUrl}/request/{session.Token}";
+
+        _audit.Append(
+            profile.Name,
+            "request_secret",
+            AuditDecision.Allow,
+            secretName: session.SecretName,
+            durationMs: sw.ElapsedMilliseconds,
+            note: $"Created one-time secret request (expires={session.ExpiresAt:O})");
+
+        return BrokerResult<BrokerRequestSecretResponse>.Success(new BrokerRequestSecretResponse(
+            Token: session.Token,
+            SecretName: session.SecretName,
+            Status: session.Status,
+            RequestUrl: requestUrl,
+            ExpiresAt: session.ExpiresAt,
+            Instructions: $"Ask the human operator to open {requestUrl} in their browser and store '{session.SecretName}' directly in Hasp (Local vault.enc or Bitwarden). Never ask the user to paste the secret into chat."));
     }
 
     public BrokerResult<AgenticAuditSummary> AuditSummary(
@@ -885,7 +1316,15 @@ public sealed partial class BrokerService
         return ordered;
     }
 
-    private static string SubstitutePlaceholders(string input, Dictionary<string, SecretEntry> secrets)
+    private SecretRedactor BuildRedactor(IEnumerable<string> activeResolvedValues)
+    {
+        var all = new List<string>(_vault.GetAllSecretValues());
+        all.AddRange(_secretResolver.GetCachedValuesForRedaction());
+        all.AddRange(activeResolvedValues);
+        return new SecretRedactor(all);
+    }
+
+    private static string SubstitutePlaceholders(string input, Dictionary<string, string> secrets)
     {
         if (string.IsNullOrEmpty(input) || secrets.Count == 0 || !input.Contains("{{secret:", StringComparison.Ordinal))
         {
@@ -895,8 +1334,18 @@ public sealed partial class BrokerService
         return SecretPlaceholderRegex().Replace(input, match =>
         {
             var name = match.Groups[1].Value;
-            return secrets.TryGetValue(name, out var entry) ? entry.Value : match.Value;
+            return secrets.TryGetValue(name, out var value) ? value : match.Value;
         });
+    }
+
+    private static string? TryExtractPath(string url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri))
+        {
+            return null;
+        }
+
+        return uri.AbsolutePath;
     }
 
     private static string? TryExtractHostPort(string url)

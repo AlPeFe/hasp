@@ -111,12 +111,44 @@ HASP_TOKEN = "hsp_codex_replace_with_token"
 
 Keep `~/.codex/config.toml` at mode `0600` if you store the token inline, or inject `HASP_TOKEN` from your shell environment when launching Codex.
 
+## Remote Home-Hosted Access via Cloudflare Tunnel + Cloudflare Access
+
+To host `haspd` on your home server and connect `hasp mcp` from any laptop, workstation, or VPS without opening router ports:
+
+1. Keep `haspd` bound strictly to loopback (`127.0.0.1:8443`) and set `--public-url https://hasp.example.com`:
+   ```bash
+   haspd --dir /var/lib/hasp --socket /run/hasp/hasp.sock --ui-listen 127.0.0.1:8443 --public-url https://hasp.example.com
+   ```
+2. Point a Cloudflare Tunnel ingress rule for `hasp.example.com` at `http://127.0.0.1:8443`.
+3. Protect `hasp.example.com` with **Cloudflare Access**:
+   - **Human policy** (for `/` web console, Approvals, and `/request/*` one-time links): require your identity (email OTP / GitHub / Passkey).
+   - **Service Auth policy** (for `/broker/rpc` remote agents): create a Cloudflare Access **Service Token** (`CF-Access-Client-Id` + `CF-Access-Client-Secret`).
+4. On any remote host, point `hasp mcp` at `HASP_URL` (plaintext `http://` is refused for non-loopback hosts):
+
+```json
+{
+  "mcpServers": {
+    "hasp": {
+      "command": "hasp",
+      "args": ["mcp"],
+      "env": {
+        "HASP_URL": "https://hasp.example.com",
+        "HASP_TOKEN": "${HASP_TOKEN_LAPTOP}",
+        "HASP_CF_ACCESS_CLIENT_ID": "${CF_ACCESS_CLIENT_ID}",
+        "HASP_CF_ACCESS_CLIENT_SECRET": "${CF_ACCESS_CLIENT_SECRET}"
+      }
+    }
+  }
+}
+```
+
 ## Available MCP tools
 
 | Tool | Purpose | Secret exposure |
 |---|---|---|
-| `hasp_list` | List secret handles, scopes, and allowed hosts visible to the profile | None (metadata only) |
-| `hasp_http` | Execute an HTTP request replacing `{{secret:NAME}}` placeholders server-side | Redacted in response headers and body |
-| `hasp_exec` | Run a command with allowed secrets injected into process env vars only | Redacted in stdout and stderr |
-| `hasp_get` | Read a raw secret value (denied by default unless both profile and secret opt in) | Explicit opt-in only |
+| `hasp_list` | List secret handles, backend (`Local`/`Bitwarden`), scopes, and host/method/path rules | None (metadata only) |
+| `hasp_http` | Execute an HTTP request replacing `{{secret:NAME}}` placeholders server-side (with optional `ask` approval) | Redacted in response headers and body |
+| `hasp_exec` | Run an allowlisted binary with secrets injected into child env vars only | Redacted in stdout and stderr |
+| `hasp_get` | Read a raw secret value (denied by default; supports one-time human break-glass approval) | Explicit opt-in or one-time approval |
+| `hasp_request_secret` | Request a missing secret from the human via a one-time browser URL (`/request/<token>`) | None (human enters directly into Hasp) |
 | `hasp_audit_summary` | Return recent audit counts, redactions, and anomaly flags for the caller profile | None |

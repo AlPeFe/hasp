@@ -16,7 +16,7 @@ public sealed class McpStdioServer
 {
     public const string ProtocolVersion = "2024-11-05";
     public const string ServerName = "hasp";
-    public const string ServerVersion = "0.1.0";
+    public const string ServerVersion = "0.2.0";
 
     private static readonly JsonSerializerOptions RpcJson = new()
     {
@@ -32,12 +32,19 @@ public sealed class McpStdioServer
     }
 
     private readonly UnixSocketClient? _socketClient;
+    private readonly RemoteBrokerClient? _remoteClient;
     private readonly BrokerService? _localBroker;
     private readonly string? _agentToken;
 
     public McpStdioServer(UnixSocketClient socketClient, string? agentToken)
     {
         _socketClient = socketClient ?? throw new ArgumentNullException(nameof(socketClient));
+        _agentToken = agentToken;
+    }
+
+    public McpStdioServer(RemoteBrokerClient remoteClient, string? agentToken)
+    {
+        _remoteClient = remoteClient ?? throw new ArgumentNullException(nameof(remoteClient));
         _agentToken = agentToken;
     }
 
@@ -211,6 +218,7 @@ public sealed class McpStdioServer
                 "hasp_http" => await InvokeBrokerAsync("http", DeserializeRequired<BrokerHttpRequest>(arguments, "hasp_http"), ct).ConfigureAwait(false),
                 "hasp_exec" => await InvokeBrokerAsync("exec", DeserializeRequired<BrokerExecRequest>(arguments, "hasp_exec"), ct).ConfigureAwait(false),
                 "hasp_get" => await InvokeBrokerAsync("get", DeserializeRequired<BrokerGetRequest>(arguments, "hasp_get"), ct).ConfigureAwait(false),
+                "hasp_request_secret" => await InvokeBrokerAsync("request_secret", DeserializeRequired<BrokerRequestSecretRequest>(arguments, "hasp_request_secret"), ct).ConfigureAwait(false),
                 "hasp_audit_summary" => await InvokeBrokerAsync("audit_summary", DeserializeOrDefault<BrokerAuditSummaryRequest>(arguments), ct).ConfigureAwait(false),
                 _ => throw new UnknownToolException(toolName)
             };
@@ -257,6 +265,21 @@ public sealed class McpStdioServer
 
     private async Task<(bool Ok, object Payload)> InvokeBrokerAsync(string method, object? requestParams, CancellationToken ct)
     {
+        if (_remoteClient is not null)
+        {
+            var resp = await _remoteClient.SendAsync(method, requestParams, _agentToken, cancellationToken: ct).ConfigureAwait(false);
+            if (resp.Ok)
+            {
+                return (true, resp.Result.HasValue ? (object)resp.Result.Value : new { });
+            }
+
+            return (false, new
+            {
+                ok = false,
+                error = resp.Error ?? new IpcError("error", "Remote broker call failed.")
+            });
+        }
+
         if (_socketClient is not null)
         {
             var resp = await _socketClient.SendAsync(method, requestParams, _agentToken, cancellationToken: ct).ConfigureAwait(false);
@@ -274,7 +297,7 @@ public sealed class McpStdioServer
 
         if (_localBroker is null)
         {
-            throw new InvalidOperationException("MCP server has neither a daemon socket nor a local broker configured.");
+            throw new InvalidOperationException("MCP server has neither a remote URL, daemon socket, nor local broker configured.");
         }
 
         switch (method)
@@ -299,7 +322,13 @@ public sealed class McpStdioServer
 
             case "get":
             {
-                var r = _localBroker.Get(_agentToken, (BrokerGetRequest)requestParams!);
+                var r = await _localBroker.GetAsync(_agentToken, (BrokerGetRequest)requestParams!, ct).ConfigureAwait(false);
+                return WrapBrokerResult(r);
+            }
+
+            case "request_secret":
+            {
+                var r = _localBroker.RequestSecret(_agentToken, (BrokerRequestSecretRequest)requestParams!);
                 return WrapBrokerResult(r);
             }
 
@@ -426,15 +455,39 @@ public sealed class McpStdioServer
         new
         {
             name = "hasp_get",
-            description = "Read a raw secret value. Denied by default unless BOTH the agent profile and secret explicitly enable allowRawRead.",
+            description = "Read a raw secret value. Denied by default unless BOTH profile and secret allow raw reads, OR the secret enables one-time human approval (break-glass).",
             inputSchema = new
             {
                 type = "object",
                 properties = new
                 {
-                    name = new { type = "string", description = "Secret handle name." }
+                    name = new { type = "string", description = "Secret handle name." },
+                    reason = new { type = "string", description = "Short reason shown to the human if approval is required." }
                 },
                 required = new[] { "name" },
+                additionalProperties = false
+            }
+        },
+        new
+        {
+            name = "hasp_request_secret",
+            description = "Ask the human operator to store a missing secret (in Local vault.enc or Bitwarden) via a one-time browser URL so the value never enters chat.",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    name = new { type = "string", description = "Secret handle name to request (e.g. stripe_api_key)." },
+                    reason = new { type = "string", description = "Why the secret is needed (displayed to the human as agent-authored text)." },
+                    description = new { type = "string", description = "Optional short description for the secret." },
+                    scopes = new { type = "array", items = new { type = "string" }, description = "Optional requested scopes (constrained to caller profile scopes)." },
+                    allowedHosts = new { type = "array", items = new { type = "string" }, description = "Suggested allowed_hosts (e.g. api.stripe.com)." },
+                    allowedMethods = new { type = "array", items = new { type = "string" }, description = "Suggested allowed HTTP methods (e.g. GET, POST)." },
+                    allowedPaths = new { type = "array", items = new { type = "string" }, description = "Suggested allowed path globs (e.g. /v1/charges/**)." },
+                    envVarName = new { type = "string", description = "Optional env var name." },
+                    replaceExisting = new { type = "boolean", description = "Set true to request rotating an existing secret." }
+                },
+                required = new[] { "name", "reason" },
                 additionalProperties = false
             }
         },

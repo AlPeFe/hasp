@@ -293,7 +293,19 @@ public sealed class UnixSocketServer : IAsyncDisposable
                         return new IpcResponse(req.Id, false, Error: new IpcError("invalid_request", "Missing get params."));
                     }
 
-                    var res = _broker.Get(req.Token, p);
+                    var res = await _broker.GetAsync(req.Token, p, ct).ConfigureAwait(false);
+                    return ToIpcResponse(req.Id, res);
+                }
+
+                case "request_secret":
+                {
+                    var p = DeserializeParams<BrokerRequestSecretRequest>(req.Params);
+                    if (p is null)
+                    {
+                        return new IpcResponse(req.Id, false, Error: new IpcError("invalid_request", "Missing request_secret params."));
+                    }
+
+                    var res = _broker.RequestSecret(req.Token, p);
                     return ToIpcResponse(req.Id, res);
                 }
 
@@ -342,7 +354,21 @@ public sealed class UnixSocketServer : IAsyncDisposable
                 var p = DeserializeParams<AdminSetSecretRequest>(req.Params)
                     ?? throw new ArgumentException("Missing secret parameters.");
                 ValidateHostPatterns(p.AllowedHosts);
-                var meta = _vault.SetSecret(p.Name, p.Value, p.Description ?? "", p.Scopes, p.AllowedHosts, p.AllowRawRead, p.EnvVarName, p.Tags);
+                var meta = _vault.SetSecret(
+                    p.Name,
+                    p.Value,
+                    p.Description ?? "",
+                    p.Scopes,
+                    p.AllowedHosts,
+                    p.AllowRawRead,
+                    p.EnvVarName,
+                    p.Tags,
+                    p.Backend,
+                    p.ExternalRef,
+                    p.AllowedMethods,
+                    p.AllowedPaths,
+                    p.RequireApproval,
+                    p.AllowApprovalRawRead);
                 _audit.Append("admin-ipc", "admin.secret.set", AuditDecision.Allow, secretName: meta.Name);
                 return new IpcResponse(req.Id, true, meta);
             }
@@ -376,9 +402,16 @@ public sealed class UnixSocketServer : IAsyncDisposable
             {
                 var p = DeserializeParams<AdminAddProfileRequest>(req.Params)
                     ?? throw new ArgumentException("Missing profile parameters.");
-                var (profile, rawToken) = _policy.CreateProfile(p.Name, p.Scopes, p.AllowHttp, p.AllowExec, p.AllowRawRead, p.MaxRequestsPerMinute);
+                var (profile, rawToken) = _policy.CreateProfile(p.Name, p.Scopes, p.AllowHttp, p.AllowExec, p.AllowRawRead, p.MaxRequestsPerMinute, p.AllowedExecCommands);
                 _audit.Append("admin-ipc", "admin.profile.add", AuditDecision.Allow, note: $"profile={profile.Name}");
                 return new IpcResponse(req.Id, true, new AdminProfileTokenResponse(profile, rawToken));
+            }
+
+            case "admin.profile.revoke_all":
+            {
+                var count = _policy.RevokeAllProfiles();
+                _audit.Append("admin-ipc", "admin.profile.revoke_all", AuditDecision.Allow, note: $"killswitch revoked={count}");
+                return new IpcResponse(req.Id, true, new { revokedCount = count });
             }
 
             case "admin.profile.list":

@@ -100,7 +100,8 @@ public sealed class PolicyEngine
         bool allowHttp = true,
         bool allowExec = false,
         bool allowRawRead = false,
-        int maxRequestsPerMinute = 60)
+        int maxRequestsPerMinute = 60,
+        IEnumerable<string>? allowedExecCommands = null)
     {
         var validName = NameValidation.ValidateProfileName(name);
         var normScopes = NameValidation.NormalizeScopes(scopes, defaultToShared: false);
@@ -114,6 +115,7 @@ public sealed class PolicyEngine
             throw new ArgumentOutOfRangeException(nameof(maxRequestsPerMinute), "Rate limit must be non-negative.");
         }
 
+        var normExecCommands = NameValidation.NormalizeAllowedExecCommands(allowedExecCommands);
         var (rawToken, tokenPrefix, tokenHash) = VaultCrypto.GenerateAgentToken();
 
         lock (_sync)
@@ -133,7 +135,8 @@ public sealed class PolicyEngine
                 TokenHashSha256: tokenHash,
                 TokenPrefix: tokenPrefix,
                 CreatedAt: DateTimeOffset.UtcNow,
-                Revoked: false);
+                Revoked: false,
+                AllowedExecCommands: normExecCommands);
 
             var updatedProfiles = _document.Profiles
                 .Append(profile)
@@ -223,6 +226,130 @@ public sealed class PolicyEngine
             _store.Save(_document);
             return true;
         }
+    }
+
+    /// <summary>
+    /// Emergency killswitch: immediately revokes every active agent profile and persists policy.json.
+    /// Returns the number of newly revoked profiles.
+    /// </summary>
+    public int RevokeAllProfiles()
+    {
+        lock (_sync)
+        {
+            var revokedCount = 0;
+            var updated = new AgentProfile[_document.Profiles.Length];
+            for (var i = 0; i < _document.Profiles.Length; i++)
+            {
+                var p = _document.Profiles[i];
+                if (!p.Revoked)
+                {
+                    updated[i] = p with { Revoked = true };
+                    revokedCount++;
+                }
+                else
+                {
+                    updated[i] = p;
+                }
+            }
+
+            if (revokedCount > 0)
+            {
+                _document = _document with
+                {
+                    UpdatedAt = DateTimeOffset.UtcNow,
+                    Profiles = updated
+                };
+                _store.Save(_document);
+            }
+
+            return revokedCount;
+        }
+    }
+
+    public TelegramSettings GetTelegramSettings()
+    {
+        lock (_sync)
+        {
+            return _document.Telegram ?? new TelegramSettings(Enabled: false, ChatId: null);
+        }
+    }
+
+    public TelegramSettings UpdateTelegramSettings(bool enabled, string? chatId)
+    {
+        var normalizedChat = string.IsNullOrWhiteSpace(chatId) ? null : chatId.Trim();
+        lock (_sync)
+        {
+            var settings = new TelegramSettings(enabled, normalizedChat);
+            _document = _document with
+            {
+                UpdatedAt = DateTimeOffset.UtcNow,
+                Telegram = settings
+            };
+            _store.Save(_document);
+            return settings;
+        }
+    }
+
+    public string? GetPublicBaseUrl()
+    {
+        lock (_sync)
+        {
+            return _document.PublicBaseUrl;
+        }
+    }
+
+    public string? UpdatePublicBaseUrl(string? publicBaseUrl)
+    {
+        string? normalized = null;
+        if (!string.IsNullOrWhiteSpace(publicBaseUrl))
+        {
+            var trimmed = publicBaseUrl.Trim().TrimEnd('/');
+            if (!Uri.TryCreate(trimmed, UriKind.Absolute, out var uri) ||
+                (!string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
+                 !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)))
+            {
+                throw new ArgumentException("Public base URL must be a valid http:// or https:// URL.", nameof(publicBaseUrl));
+            }
+
+            normalized = trimmed;
+        }
+
+        lock (_sync)
+        {
+            _document = _document with
+            {
+                UpdatedAt = DateTimeOffset.UtcNow,
+                PublicBaseUrl = normalized
+            };
+            _store.Save(_document);
+            return normalized;
+        }
+    }
+
+    public int GetApprovalTimeoutSeconds()
+    {
+        lock (_sync)
+        {
+            return Math.Clamp(_document.ApprovalTimeoutSeconds <= 0 ? 180 : _document.ApprovalTimeoutSeconds, 15, 600);
+        }
+    }
+
+    public bool IsExecCommandAllowed(AgentProfile profile, string command)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        if (!profile.AllowExec || profile.Revoked || string.IsNullOrWhiteSpace(command))
+        {
+            return false;
+        }
+
+        if (profile.AllowedExecCommands is null || profile.AllowedExecCommands.Length == 0)
+        {
+            return true;
+        }
+
+        var basename = Path.GetFileName(command.Trim());
+        return profile.AllowedExecCommands.Any(
+            c => string.Equals(c, basename, StringComparison.OrdinalIgnoreCase));
     }
 
     public bool DeleteProfile(string name)
@@ -378,7 +505,7 @@ public sealed class PolicyEngine
 
         return action.ToLowerInvariant() switch
         {
-            "list" or "audit_summary" => AuditDecision.Allow,
+            "list" or "audit_summary" or "request_secret" => AuditDecision.Allow,
             "http" => profile.AllowHttp ? AuditDecision.Allow : AuditDecision.DenyPolicy,
             "exec" => profile.AllowExec ? AuditDecision.Allow : AuditDecision.DenyPolicy,
             "get" => profile.AllowRawRead ? AuditDecision.Allow : AuditDecision.DenyPolicy,

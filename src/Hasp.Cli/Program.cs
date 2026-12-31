@@ -7,7 +7,7 @@ return await HaspCliApp.RunAsync(args);
 
 public static class HaspCliApp
 {
-    public const string Version = "0.1.0";
+    public const string Version = "0.2.0";
 
     public static async Task<int> RunAsync(string[] args)
     {
@@ -52,6 +52,9 @@ public static class HaspCliApp
                 "rotate" => HandleRotate(subArgs, globalDir),
                 "rm" or "remove" or "delete" => HandleRm(subArgs, globalDir),
                 "profile" => HandleProfile(subArgs, globalDir),
+                "revoke" => HandleKillswitchRevoke(subArgs, globalDir),
+                "bitwarden" or "bw" => await HandleBitwardenAsync(subArgs, globalDir).ConfigureAwait(false),
+                "telegram" or "tg" => await HandleTelegramAsync(subArgs, globalDir).ConfigureAwait(false),
                 "audit" => HandleAudit(subArgs, globalDir),
                 "export" => HandleExport(subArgs, globalDir),
                 "import" => HandleImport(subArgs, globalDir),
@@ -135,17 +138,23 @@ public static class HaspCliApp
             Console.WriteLine("""
                 Usage: hasp set <name> [options]
 
-                Reads the secret value securely from stdin or a hidden TTY prompt.
+                Reads the secret value securely from stdin or a hidden TTY prompt (for --backend local).
                 Secret values are never accepted as CLI flags.
 
                 Options:
-                  --scopes <s1,s2>     Comma-separated scopes (default: shared)
-                  --hosts <h1,h2>      Comma-separated allowed_hosts patterns (e.g. api.example.internal,*.example.internal)
-                  --desc <text>        Human description
-                  --env <VAR_NAME>     Environment variable name used for hasp_exec / .env export
-                  --tags <t1,t2>       Comma-separated tags
-                  --allow-raw-read     Explicitly allow raw read if profile also permits it (default: false)
-                  --dir <path>         Vault directory
+                  --backend <local|bitwarden>  Storage backend (default: local = vault.enc)
+                  --bw-ref <ref>               Bitwarden item reference (e.g. bw://github/password or bw://stripe/fields.API_KEY)
+                  --scopes <s1,s2>             Comma-separated scopes (default: shared)
+                  --hosts <h1,h2>              Comma-separated allowed_hosts patterns (e.g. api.github.com,*.example.com)
+                  --methods <m1,m2>            Optional allowed HTTP methods (e.g. GET,POST)
+                  --paths <p1,p2>              Optional allowed URL path globs (e.g. /repos/org/**)
+                  --require-approval           Require human approval on each blind use (ask mode)
+                  --allow-approval-raw-read    Allow one-time human-approved raw read via hasp_get (break-glass)
+                  --desc <text>                Human description
+                  --env <VAR_NAME>             Environment variable name used for hasp_exec / .env export
+                  --tags <t1,t2>               Comma-separated tags
+                  --allow-raw-read             Explicitly allow automatic raw read if profile also permits it (default: false)
+                  --dir <path>                 Vault directory
                 """);
             return 0;
         }
@@ -154,10 +163,16 @@ public static class HaspCliApp
         var dir = globalDir;
         var scopes = new List<string>();
         var hosts = new List<string>();
+        var methods = new List<string>();
+        var paths = new List<string>();
         var tags = new List<string>();
         var description = "";
         string? envVar = null;
         var allowRawRead = false;
+        var requireApproval = false;
+        var allowApprovalRawRead = false;
+        var backend = SecretBackend.Local;
+        string? bwRef = null;
 
         for (var i = 0; i < args.Length; i++)
         {
@@ -167,6 +182,21 @@ public static class HaspCliApp
                 case "--dir":
                     dir = RequireValue(args, ref i, "--dir");
                     break;
+                case "--backend":
+                {
+                    var bRaw = RequireValue(args, ref i, "--backend");
+                    if (!Enum.TryParse<SecretBackend>(bRaw, ignoreCase: true, out backend))
+                    {
+                        return FailUsage($"Invalid --backend '{bRaw}'. Use 'local' or 'bitwarden'.");
+                    }
+
+                    break;
+                }
+                case "--bw-ref":
+                case "--ref":
+                    bwRef = RequireValue(args, ref i, arg);
+                    backend = SecretBackend.Bitwarden;
+                    break;
                 case "--scopes":
                 case "--scope":
                     scopes.AddRange(SplitCsv(RequireValue(args, ref i, arg)));
@@ -175,6 +205,20 @@ public static class HaspCliApp
                 case "--host":
                 case "--allowed-hosts":
                     hosts.AddRange(SplitCsv(RequireValue(args, ref i, arg)));
+                    break;
+                case "--methods":
+                case "--allowed-methods":
+                    methods.AddRange(SplitCsv(RequireValue(args, ref i, arg)));
+                    break;
+                case "--paths":
+                case "--allowed-paths":
+                    paths.AddRange(SplitCsv(RequireValue(args, ref i, arg)));
+                    break;
+                case "--require-approval":
+                    requireApproval = true;
+                    break;
+                case "--allow-approval-raw-read":
+                    allowApprovalRawRead = true;
                     break;
                 case "--desc":
                 case "--description":
@@ -221,11 +265,19 @@ public static class HaspCliApp
             }
         }
 
+        if (backend == SecretBackend.Bitwarden && !BitwardenSecretResolver.IsValidReference(bwRef))
+        {
+            return FailUsage("Bitwarden backend requires a valid --bw-ref (e.g. bw://item-name/password or bw://item-name/fields.API_KEY).");
+        }
+
         var vaultDir = TerminalPrompt.ResolveVaultDir(dir);
         using var vault = TerminalPrompt.OpenVault(vaultDir);
-        var audit = AgenticAuditLog.OpenInDirectory(vaultDir);
+        var audit = AgenticAuditLog.OpenAnchored(vaultDir, vault);
 
-        var secretValue = TerminalPrompt.ReadSecretFromStdinOrTty($"Secret value for '{name}': ");
+        var secretValue = backend == SecretBackend.Local
+            ? TerminalPrompt.ReadSecretFromStdinOrTty($"Secret value for '{name}': ")
+            : string.Empty;
+
         var meta = vault.SetSecret(
             name: name,
             value: secretValue,
@@ -234,11 +286,17 @@ public static class HaspCliApp
             allowedHosts: hosts,
             allowRawRead: allowRawRead,
             envVarName: envVar,
-            tags: tags);
+            tags: tags,
+            backend: backend,
+            externalRef: bwRef,
+            allowedMethods: methods,
+            allowedPaths: paths,
+            requireApproval: requireApproval,
+            allowApprovalRawRead: allowApprovalRawRead);
 
-        audit.Append("cli-admin", "secret.set", AuditDecision.Allow, secretName: meta.Name, note: $"scopes={string.Join(",", meta.Scopes)}");
+        audit.Append("cli-admin", "secret.set", AuditDecision.Allow, secretName: meta.Name, note: $"backend={meta.Backend} scopes={string.Join(",", meta.Scopes)}");
 
-        Console.WriteLine($"Stored secret '{meta.Name}' (scopes: {string.Join(", ", meta.Scopes)}; hosts: {(meta.AllowedHosts.Length == 0 ? "none" : string.Join(", ", meta.AllowedHosts))}; raw-read: {(meta.AllowRawRead ? "yes" : "no")}; rotations: {meta.RotationCount})");
+        Console.WriteLine($"Stored secret '{meta.Name}' (backend: {meta.Backend}; scopes: {string.Join(", ", meta.Scopes)}; hosts: {(meta.AllowedHosts.Length == 0 ? "none" : string.Join(", ", meta.AllowedHosts))}; approval: {(meta.RequireApproval ? "ask" : "auto")}; raw-approval: {(meta.AllowApprovalRawRead ? "yes" : "no")}; rotations: {meta.RotationCount})");
         return 0;
     }
 
@@ -286,12 +344,15 @@ public static class HaspCliApp
             return 0;
         }
 
-        Console.WriteLine($"{"NAME",-24} {"SCOPES",-18} {"ALLOWED HOSTS",-28} {"RAW",-5} {"ROT",-4} DESCRIPTION");
+        Console.WriteLine($"{"NAME",-22} {"BACKEND",-10} {"SCOPES",-16} {"ALLOWED HOSTS",-24} {"APPROVAL",-10} {"ROT",-4} DESCRIPTION");
         foreach (var item in items)
         {
             var scopesText = string.Join(",", item.Scopes);
             var hostsText = item.AllowedHosts.Length == 0 ? "-" : string.Join(",", item.AllowedHosts);
-            Console.WriteLine($"{item.Name,-24} {scopesText,-18} {hostsText,-28} {(item.AllowRawRead ? "yes" : "no"),-5} {item.RotationCount,-4} {item.Description}");
+            var aprText = item.RequireApproval
+                ? (item.AllowApprovalRawRead ? "ask+raw" : "ask")
+                : (item.AllowApprovalRawRead ? "raw-ask" : (item.AllowRawRead ? "raw-auto" : "auto"));
+            Console.WriteLine($"{item.Name,-22} {item.Backend,-10} {scopesText,-16} {hostsText,-24} {aprText,-10} {item.RotationCount,-4} {item.Description}");
         }
 
         return 0;
@@ -428,6 +489,7 @@ public static class HaspCliApp
         var allowHttp = true;
         var allowExec = false;
         var allowRawRead = false;
+        var allowedCommands = new List<string>();
         var rpm = 60;
         var json = false;
 
@@ -445,6 +507,10 @@ public static class HaspCliApp
                     break;
                 case "--allow-exec":
                     allowExec = true;
+                    break;
+                case "--allow-commands":
+                case "--allowed-commands":
+                    allowedCommands.AddRange(SplitCsv(RequireValue(args, ref i, arg)));
                     break;
                 case "--allow-raw-read":
                     allowRawRead = true;
@@ -487,7 +553,7 @@ public static class HaspCliApp
         var policy = PolicyEngine.LoadOrCreate(vaultDir);
         var audit = AgenticAuditLog.OpenInDirectory(vaultDir);
 
-        var (profile, rawToken) = policy.CreateProfile(name, scopes, allowHttp, allowExec, allowRawRead, rpm);
+        var (profile, rawToken) = policy.CreateProfile(name, scopes, allowHttp, allowExec, allowRawRead, rpm, allowedCommands);
         audit.Append("cli-admin", "profile.add", AuditDecision.Allow, note: $"profile={profile.Name} scopes={string.Join(",", profile.Scopes)}");
 
         if (json)
@@ -558,11 +624,16 @@ public static class HaspCliApp
     {
         string? name = null;
         var dir = globalDir;
+        var all = false;
         for (var i = 0; i < args.Length; i++)
         {
             if (args[i] == "--dir")
             {
                 dir = RequireValue(args, ref i, "--dir");
+            }
+            else if (args[i] == "--all")
+            {
+                all = true;
             }
             else if (args[i].StartsWith('-'))
             {
@@ -574,14 +645,22 @@ public static class HaspCliApp
             }
         }
 
-        if (string.IsNullOrWhiteSpace(name))
-        {
-            return FailUsage("Profile name is required: hasp profile revoke <name>");
-        }
-
         var vaultDir = TerminalPrompt.ResolveVaultDir(dir);
         var policy = PolicyEngine.LoadOrCreate(vaultDir);
         var audit = AgenticAuditLog.OpenInDirectory(vaultDir);
+
+        if (all)
+        {
+            var count = policy.RevokeAllProfiles();
+            audit.Append("cli-admin", "profile.revoke_all", AuditDecision.Allow, note: $"killswitch revoked={count}");
+            Console.WriteLine($"KILLSWITCH: Revoked {count} active agent profile(s).");
+            return 0;
+        }
+
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            return FailUsage("Profile name or --all is required: hasp profile revoke <name|--all>");
+        }
 
         if (!policy.RevokeProfile(name))
         {
@@ -592,6 +671,220 @@ public static class HaspCliApp
         audit.Append("cli-admin", "profile.revoke", AuditDecision.Allow, note: $"profile={name}");
         Console.WriteLine($"Revoked agent profile '{name}'.");
         return 0;
+    }
+
+    private static int HandleKillswitchRevoke(string[] args, string? globalDir)
+    {
+        if (args.Length == 0 || args[0] is "-h" or "--help")
+        {
+            Console.WriteLine("Usage: hasp revoke --all [--dir <path>]");
+            return 0;
+        }
+
+        return HandleProfileRevoke(args, globalDir);
+    }
+
+    private static async Task<int> HandleBitwardenAsync(string[] args, string? globalDir)
+    {
+        if (args.Length == 0 || args[0] is "-h" or "--help")
+        {
+            Console.WriteLine("""
+                Usage:
+                  hasp bitwarden status [--json] [--dir <path>]
+                  hasp bitwarden session [--clear] [--dir <path>]   Store or clear encrypted BW_SESSION in vault.enc
+                  hasp bitwarden sync [--dir <path>]                Sync Bitwarden CLI cache
+                """);
+            return 0;
+        }
+
+        var action = args[0].ToLowerInvariant();
+        var subArgs = args.Skip(1).ToArray();
+        var dir = globalDir;
+        var json = false;
+        var clear = false;
+
+        for (var i = 0; i < subArgs.Length; i++)
+        {
+            switch (subArgs[i])
+            {
+                case "--dir":
+                    dir = RequireValue(subArgs, ref i, "--dir");
+                    break;
+                case "--json":
+                    json = true;
+                    break;
+                case "--clear":
+                    clear = true;
+                    break;
+                default:
+                    return FailUsage($"Unknown option '{subArgs[i]}' for 'hasp bitwarden {action}'.");
+            }
+        }
+
+        var vaultDir = TerminalPrompt.ResolveVaultDir(dir);
+        using var vault = TerminalPrompt.OpenVault(vaultDir);
+        var bw = new BitwardenSecretResolver(vault);
+
+        switch (action)
+        {
+            case "status":
+            {
+                var status = await bw.GetStatusAsync().ConfigureAwait(false);
+                if (json)
+                {
+                    Console.WriteLine(JsonSerializer.Serialize(status, HaspJson.Indented));
+                    return status.Available ? 0 : 1;
+                }
+
+                Console.WriteLine($"Bitwarden CLI: {(status.Available ? status.Status : "unavailable")}");
+                Console.WriteLine($"  Server:         {status.ServerUrl ?? "-"}");
+                Console.WriteLine($"  User:           {status.UserEmail ?? "-"}");
+                Console.WriteLine($"  Stored Session: {(status.HasStoredSession ? "yes (encrypted in vault.enc)" : "no (uses BW_SESSION env)")}");
+                if (!string.IsNullOrWhiteSpace(status.ErrorMessage))
+                {
+                    Console.WriteLine($"  Detail:         {status.ErrorMessage}");
+                }
+
+                return status.Available ? 0 : 1;
+            }
+
+            case "session":
+            {
+                var audit = AgenticAuditLog.OpenAnchored(vaultDir, vault);
+                if (clear)
+                {
+                    vault.RemoveSystemSecret(BitwardenSecretResolver.SessionSystemSecretKey);
+                    audit.Append("cli-admin", "bitwarden.session.clear", AuditDecision.Allow);
+                    Console.WriteLine("Cleared stored Bitwarden session from vault.enc.");
+                    return 0;
+                }
+
+                var session = TerminalPrompt.ReadSecretFromStdinOrTty("BW_SESSION token (from 'bw unlock --raw'): ");
+                vault.SetSystemSecret(BitwardenSecretResolver.SessionSystemSecretKey, session);
+                audit.Append("cli-admin", "bitwarden.session.set", AuditDecision.Allow);
+                Console.WriteLine("Stored encrypted BW_SESSION in vault.enc.");
+                return 0;
+            }
+
+            case "sync":
+            {
+                await bw.SyncAsync().ConfigureAwait(false);
+                Console.WriteLine("Bitwarden vault synced.");
+                return 0;
+            }
+
+            default:
+                return FailUsage($"Unknown bitwarden action '{action}'. Use status, session, or sync.");
+        }
+    }
+
+    private static async Task<int> HandleTelegramAsync(string[] args, string? globalDir)
+    {
+        if (args.Length == 0 || args[0] is "-h" or "--help")
+        {
+            Console.WriteLine("""
+                Usage:
+                  hasp telegram status [--json] [--dir <path>]
+                  hasp telegram enable --chat-id <id> [--set-token] [--dir <path>]
+                  hasp telegram disable [--dir <path>]
+                  hasp telegram test [--dir <path>]
+                """);
+            return 0;
+        }
+
+        var action = args[0].ToLowerInvariant();
+        var subArgs = args.Skip(1).ToArray();
+        var dir = globalDir;
+        string? chatId = null;
+        var setToken = false;
+        var json = false;
+
+        for (var i = 0; i < subArgs.Length; i++)
+        {
+            switch (subArgs[i])
+            {
+                case "--dir":
+                    dir = RequireValue(subArgs, ref i, "--dir");
+                    break;
+                case "--chat-id":
+                    chatId = RequireValue(subArgs, ref i, "--chat-id");
+                    break;
+                case "--set-token":
+                    setToken = true;
+                    break;
+                case "--json":
+                    json = true;
+                    break;
+                default:
+                    return FailUsage($"Unknown option '{subArgs[i]}' for 'hasp telegram {action}'.");
+            }
+        }
+
+        var vaultDir = TerminalPrompt.ResolveVaultDir(dir);
+        using var vault = TerminalPrompt.OpenVault(vaultDir);
+        var policy = PolicyEngine.LoadOrCreate(vaultDir);
+        var audit = AgenticAuditLog.OpenAnchored(vaultDir, vault);
+
+        switch (action)
+        {
+            case "status":
+            {
+                var cfg = policy.GetTelegramSettings();
+                var hasToken = vault.HasSystemSecret(TelegramNotifier.BotTokenSystemSecretKey);
+                if (json)
+                {
+                    Console.WriteLine(JsonSerializer.Serialize(new { cfg.Enabled, cfg.ChatId, hasBotToken = hasToken }, HaspJson.Indented));
+                    return 0;
+                }
+
+                Console.WriteLine($"Telegram Approvals: {(cfg.Enabled ? "ENABLED" : "DISABLED (optional)")}");
+                Console.WriteLine($"  Chat ID:   {cfg.ChatId ?? "-"}");
+                Console.WriteLine($"  Bot Token: {(hasToken ? "stored (encrypted in vault.enc)" : "not set")}");
+                return 0;
+            }
+
+            case "enable":
+            {
+                var existing = policy.GetTelegramSettings();
+                var effectiveChat = chatId ?? existing.ChatId;
+                if (string.IsNullOrWhiteSpace(effectiveChat))
+                {
+                    return FailUsage("--chat-id <id> is required when enabling Telegram for the first time.");
+                }
+
+                if (setToken || !vault.HasSystemSecret(TelegramNotifier.BotTokenSystemSecretKey))
+                {
+                    var botToken = TerminalPrompt.ReadSecretFromStdinOrTty("Telegram Bot Token: ");
+                    vault.SetSystemSecret(TelegramNotifier.BotTokenSystemSecretKey, botToken);
+                }
+
+                policy.UpdateTelegramSettings(enabled: true, effectiveChat);
+                audit.Append("cli-admin", "telegram.enable", AuditDecision.Allow, note: $"chatId={effectiveChat}");
+                Console.WriteLine($"Telegram approvals ENABLED (chat ID: {effectiveChat}).");
+                return 0;
+            }
+
+            case "disable":
+            {
+                var existing = policy.GetTelegramSettings();
+                policy.UpdateTelegramSettings(enabled: false, existing.ChatId);
+                audit.Append("cli-admin", "telegram.disable", AuditDecision.Allow);
+                Console.WriteLine("Telegram approvals DISABLED.");
+                return 0;
+            }
+
+            case "test":
+            {
+                var approvals = new ApprovalCoordinator();
+                await using var tg = new TelegramNotifier(vault, policy, approvals, audit);
+                var (ok, msg) = await tg.SendTestMessageAsync().ConfigureAwait(false);
+                Console.WriteLine(ok ? $"OK: {msg}" : $"FAIL: {msg}");
+                return ok ? 0 : 1;
+            }
+
+            default:
+                return FailUsage($"Unknown telegram action '{action}'. Use status, enable, disable, or test.");
+        }
     }
 
     private static int HandleProfileRotate(string[] args, string? globalDir)
@@ -800,8 +1093,25 @@ public static class HaspCliApp
             }
         }
 
-        var audit = AgenticAuditLog.OpenInDirectory(TerminalPrompt.ResolveVaultDir(dir));
-        var result = audit.VerifyChain();
+        var vaultDir = TerminalPrompt.ResolveVaultDir(dir);
+        AuditAnchor? anchor = null;
+        try
+        {
+            if (!VaultStore.IsPassphraseProtected(vaultDir) &&
+                File.Exists(Path.Combine(vaultDir, VaultStore.DefaultVaultFileName)) &&
+                File.Exists(Path.Combine(vaultDir, VaultStore.DefaultKeyFileName)))
+            {
+                using var v = VaultStore.OpenWithKeyFile(vaultDir);
+                anchor = v.GetAuditAnchor();
+            }
+        }
+        catch
+        {
+            // Fall back to chain-only verification if vault keyfile isn't readable by this caller.
+        }
+
+        var audit = AgenticAuditLog.OpenInDirectory(vaultDir);
+        var result = audit.VerifyChain(anchor);
 
         if (json)
         {
@@ -1128,6 +1438,7 @@ public static class HaspCliApp
     private static async Task<int> HandleMcpAsync(string[] args, string? globalDir)
     {
         string? socketPath = null;
+        string? remoteUrl = null;
         string? explicitDir = globalDir;
 
         for (var i = 0; i < args.Length; i++)
@@ -1137,13 +1448,20 @@ public static class HaspCliApp
                 case "-h":
                 case "--help":
                     Console.WriteLine("""
-                        Usage: hasp mcp [--socket <path> | --dir <path>]
+                        Usage: hasp mcp [--url <https://...> | --socket <path> | --dir <path>]
 
                         Runs an MCP JSON-RPC 2.0 stdio server (protocolVersion: "2024-11-05").
                         Reads HASP_TOKEN (or VAULT_TOKEN) from environment — never logged.
-                        Exposes: hasp_list, hasp_http, hasp_exec, hasp_get, hasp_audit_summary.
+                        For remote home-hosted access (e.g. via Cloudflare Tunnel + Access), set:
+                          HASP_URL=https://hasp.example.com
+                          HASP_CF_ACCESS_CLIENT_ID=...     (optional Cloudflare Access Service Token)
+                          HASP_CF_ACCESS_CLIENT_SECRET=... (optional Cloudflare Access Service Token)
+                        Exposes: hasp_list, hasp_http, hasp_exec, hasp_get, hasp_request_secret, hasp_audit_summary.
                         """);
                     return 0;
+                case "--url":
+                    remoteUrl = RequireValue(args, ref i, "--url");
+                    break;
                 case "--socket":
                     socketPath = RequireValue(args, ref i, "--socket");
                     break;
@@ -1171,13 +1489,27 @@ public static class HaspCliApp
         using var stdin = Console.OpenStandardInput();
         using var stdout = Console.OpenStandardOutput();
 
+        // Remote HTTPS broker mode if --url or HASP_URL is provided.
+        remoteUrl ??= Environment.GetEnvironmentVariable("HASP_URL");
+        if (!string.IsNullOrWhiteSpace(remoteUrl) && string.IsNullOrWhiteSpace(socketPath) && string.IsNullOrWhiteSpace(explicitDir))
+        {
+            var cfId = Environment.GetEnvironmentVariable("HASP_CF_ACCESS_CLIENT_ID")
+                ?? Environment.GetEnvironmentVariable("CF_ACCESS_CLIENT_ID");
+            var cfSecret = Environment.GetEnvironmentVariable("HASP_CF_ACCESS_CLIENT_SECRET")
+                ?? Environment.GetEnvironmentVariable("CF_ACCESS_CLIENT_SECRET");
+            using var remoteClient = new RemoteBrokerClient(remoteUrl, cfId, cfSecret);
+            var server = new McpStdioServer(remoteClient, token);
+            await server.RunAsync(stdin, stdout, cts.Token).ConfigureAwait(false);
+            return 0;
+        }
+
         // Direct local vault mode if --dir was explicitly given and --socket was not.
         if (!string.IsNullOrWhiteSpace(explicitDir) && string.IsNullOrWhiteSpace(socketPath))
         {
             var vaultDir = TerminalPrompt.ResolveVaultDir(explicitDir);
             using var vault = TerminalPrompt.OpenVault(vaultDir);
             var policy = PolicyEngine.LoadOrCreate(vaultDir);
-            var audit = AgenticAuditLog.OpenInDirectory(vaultDir);
+            var audit = AgenticAuditLog.OpenAnchored(vaultDir, vault);
             var broker = new BrokerService(vault, policy, audit);
             var server = new McpStdioServer(broker, token);
             await server.RunAsync(stdin, stdout, cts.Token).ConfigureAwait(false);
@@ -1258,15 +1590,18 @@ public static class HaspCliApp
 
             Commands:
               init       Initialize encrypted vault + master key (0600) + default policy
-              set        Store or update a secret (value read from stdin or hidden TTY)
+              set        Store local secret or link a Bitwarden item (--backend local|bitwarden)
               list       List secret metadata (never prints secret values)
-              rotate     Rotate a secret's value safely and increment rotation count
+              rotate     Rotate a local secret's value safely and increment rotation count
               rm         Remove a secret from the vault
               profile    Manage scoped agent profiles and tokens (add, list, revoke, rotate, rm)
+              revoke     Emergency killswitch: 'hasp revoke --all' revokes every active agent token
+              bitwarden  Configure Bitwarden Free CLI integration (status, session, sync)
+              telegram   Optional approval notifications via Telegram (status, enable, disable, test)
               audit      Inspect, verify, summarize, or export the hash-chained audit log
               export     Export encrypted .hasp.enc backup, metadata JSON, or opt-in .env
               import     Import an encrypted .hasp.enc backup bundle
-              mcp        Run the MCP JSON-RPC 2.0 stdio server for AI agents
+              mcp        Run MCP JSON-RPC 2.0 stdio server (local Unix socket or remote HTTPS)
 
             Run 'hasp <command> --help' for detailed command options.
             """);

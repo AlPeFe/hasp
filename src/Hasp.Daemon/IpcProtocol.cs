@@ -175,9 +175,28 @@ public sealed record BrokerExecResponse(
     bool TimedOut = false,
     bool Truncated = false);
 
-public sealed record BrokerGetRequest(string Name);
+public sealed record BrokerGetRequest(string Name, string? Reason = null);
 
 public sealed record BrokerGetResponse(string Name, string Value);
+
+public sealed record BrokerRequestSecretRequest(
+    string Name,
+    string Reason,
+    string? Description = null,
+    string[]? Scopes = null,
+    string[]? AllowedHosts = null,
+    string[]? AllowedMethods = null,
+    string[]? AllowedPaths = null,
+    string? EnvVarName = null,
+    bool ReplaceExisting = false);
+
+public sealed record BrokerRequestSecretResponse(
+    string Token,
+    string SecretName,
+    SecretRequestStatus Status,
+    string RequestUrl,
+    DateTimeOffset ExpiresAt,
+    string Instructions);
 
 public sealed record BrokerAuditSummaryRequest(
     string? AgentProfile = null,
@@ -194,7 +213,13 @@ public sealed record AdminSetSecretRequest(
     string[]? AllowedHosts = null,
     bool AllowRawRead = false,
     string? EnvVarName = null,
-    string[]? Tags = null);
+    string[]? Tags = null,
+    SecretBackend Backend = SecretBackend.Local,
+    string? ExternalRef = null,
+    string[]? AllowedMethods = null,
+    string[]? AllowedPaths = null,
+    bool RequireApproval = false,
+    bool AllowApprovalRawRead = false);
 
 public sealed record AdminRotateSecretRequest(string Name, string Value);
 
@@ -206,7 +231,8 @@ public sealed record AdminAddProfileRequest(
     bool AllowHttp = true,
     bool AllowExec = false,
     bool AllowRawRead = false,
-    int MaxRequestsPerMinute = 60);
+    int MaxRequestsPerMinute = 60,
+    string[]? AllowedExecCommands = null);
 
 public sealed record AdminProfileNameRequest(string Name);
 

@@ -8,7 +8,7 @@
 
 AI coding agents need API keys, registry tokens, and service credentials to test endpoints, open pull requests, and run deployment commands. Handing those tokens directly to an agent via `.env` files or environment dumps puts plaintext secrets inside the model context window and exposes them to prompt injection.
 
-Hasp keeps encrypted credentials inside a local daemon (`haspd`) and exposes a scoped MCP interface (`hasp mcp`). Agents reference secrets by handle (`{{secret:github_token}}` or env injection). Hasp enforces per-agent scopes and per-secret `allowed_hosts`, strips HTTP redirects, scrubs raw/URL/Base64/JSON-escaped leaks from outputs, and writes every action into a hash-chained audit log.
+Hasp keeps encrypted credentials inside a local daemon (`haspd`) — or links items directly from **Bitwarden Free / Vaultwarden** via `bw` without duplicating passwords — and exposes a scoped MCP interface (`hasp mcp`) over local Unix sockets or remote HTTPS (for example behind **Cloudflare Tunnel + Cloudflare Access**). Agents reference secrets by handle (`{{secret:github_token}}` or env injection). Hasp enforces per-agent scopes, per-secret `allowed_hosts`, HTTP `allowed_methods` and `allowed_paths`, optional human approvals (for both blind use and one-time break-glass raw reads, with toggleable Telegram alerts), strips HTTP redirects, scrubs raw/URL/Base64/JSON-escaped leaks from outputs, and writes every action into a hash-chained audit log anchored inside `vault.enc`.
 
 ## How Hasp compares
 
@@ -42,14 +42,33 @@ Initialize a vault directory (creates `vault.enc`, `master.key` at mode `0600`, 
 hasp init --dir ~/.local/share/hasp
 ```
 
-Store a secret without putting its value in shell history or `argv`:
+Store a local secret in `vault.enc` without putting its value in shell history or `argv`:
 
 ```bash
 printf '%s' 'ghp_example_secret_value' | hasp set github_token \
   --dir ~/.local/share/hasp \
   --scopes shared,t3 \
   --hosts api.github.com \
+  --methods GET,POST \
+  --paths /repos/myorg/** \
   --desc "GitHub API token for issue and PR automation"
+```
+
+Or link an existing item directly from **Bitwarden Free / Vaultwarden** (`bw` CLI) without copying its password into `vault.enc`:
+
+```bash
+# Unlock Bitwarden once and store encrypted BW_SESSION in vault.enc (or pass BW_SESSION env)
+bw unlock --raw | hasp bitwarden session --dir ~/.local/share/hasp
+
+hasp set stripe_key \
+  --dir ~/.local/share/hasp \
+  --backend bitwarden \
+  --bw-ref "bw://Stripe API/fields.API_KEY" \
+  --scopes shared,t3 \
+  --hosts api.stripe.com \
+  --methods GET,POST \
+  --require-approval \
+  --allow-approval-raw-read
 ```
 
 Create an agent profile and save the one-time token printed to stdout:
@@ -75,15 +94,18 @@ haspd \
 
 ## MCP setup for AI agents
 
-Hasp includes a native MCP JSON-RPC 2.0 server (`hasp mcp`) that authenticates via `HASP_TOKEN` and exposes five tools:
+Hasp includes a native MCP JSON-RPC 2.0 server (`hasp mcp`) that authenticates via `HASP_TOKEN` (over local Unix socket OR remote HTTPS via `HASP_URL` + optional Cloudflare Access Service Token) and exposes six tools:
 
-- `hasp_list`: inspect visible secret handles, scopes, and allowed hosts (never values).
-- `hasp_http`: perform an HTTP call with server-side `{{secret:NAME}}` substitution, `allowed_hosts` validation, no auto-redirects, and response scrubbing.
-- `hasp_exec`: execute a binary via `ArgumentList` (no shell interpolation) with allowed secrets injected as child env vars and scrubbed stdout/stderr.
-- `hasp_get`: raw secret read, denied by default unless both the agent profile and the secret explicitly enable `allow_raw_read`.
+- `hasp_list`: inspect visible secret handles, backend (`Local`/`Bitwarden`), scopes, and host/method/path rules (never values).
+- `hasp_http`: perform an HTTP call with server-side `{{secret:NAME}}` substitution, `allowed_hosts` + `allowed_methods` + `allowed_paths` validation, optional human approval (`ask`), no auto-redirects, and response scrubbing.
+- `hasp_exec`: execute an allowlisted binary via `ArgumentList` (no shell interpolation) with allowed secrets injected as child env vars and scrubbed stdout/stderr.
+- `hasp_get`: raw secret read, denied by default unless both the agent profile and secret enable `allowRawRead`, OR the secret enables one-time human-approved break-glass reads (`--allow-approval-raw-read`).
+- `hasp_request_secret`: generate a one-time browser URL (`/request/<token>`, 10-minute TTL) so the human can store a missing secret in `vault.enc` or link Bitwarden without ever pasting the secret into chat.
 - `hasp_audit_summary`: inspect recent audit activity, redaction counts, and anomaly flags.
 
-Ready-to-use configuration snippets for T3 Code, Hermes, Claude Code, and Codex live in [`deploy/mcp-configs.md`](deploy/mcp-configs.md).
+Optional Telegram notifications (with Approve/Deny buttons) are **off by default** and can be toggled on/off at any time in the Web UI (`Settings`) or via `hasp telegram enable|disable`.
+
+Ready-to-use configuration snippets for T3 Code, Hermes, Claude Code, Codex, and **remote Cloudflare Tunnel + Cloudflare Access** live in [`deploy/mcp-configs.md`](deploy/mcp-configs.md).
 
 ## Agentic audit log
 

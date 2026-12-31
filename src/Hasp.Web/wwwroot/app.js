@@ -27,9 +27,25 @@
     views: {
       secrets: document.getElementById("view-secrets"),
       profiles: document.getElementById("view-profiles"),
+      approvals: document.getElementById("view-approvals"),
       audit: document.getElementById("view-audit"),
       export: document.getElementById("view-export"),
+      settings: document.getElementById("view-settings"),
     },
+    navApprovalsBadge: document.getElementById("nav-approvals-badge"),
+    approvalsTbody: document.getElementById("approvals-tbody"),
+    approvalsPendingOnly: document.getElementById("approvals-pending-only"),
+    bwStatusBox: document.getElementById("bw-status-box"),
+    bwSessionForm: document.getElementById("bw-session-form"),
+    bwSessionInput: document.getElementById("bw-session-input"),
+    tgSettingsForm: document.getElementById("tg-settings-form"),
+    tgEnabled: document.getElementById("tg-enabled"),
+    tgChatId: document.getElementById("tg-chat-id"),
+    tgBotToken: document.getElementById("tg-bot-token"),
+    tgTokenHint: document.getElementById("tg-token-hint"),
+    publicUrlForm: document.getElementById("public-url-form"),
+    publicUrlInput: document.getElementById("public-url-input"),
+    requestPage: document.getElementById("request-page"),
     secretSearch: document.getElementById("secret-search"),
     secretScopeFilter: document.getElementById("secret-scope-filter"),
     secretsTbody: document.getElementById("secrets-tbody"),
@@ -242,7 +258,9 @@
 
     if (viewName === "secrets") loadSecrets();
     if (viewName === "profiles") loadProfiles();
+    if (viewName === "approvals") loadApprovals();
     if (viewName === "audit") loadAuditAll();
+    if (viewName === "settings") loadSettings();
   }
 
   function renderHeader() {
@@ -250,7 +268,7 @@
     if (state.view === "secrets") {
       els.viewTitle.textContent = "Secrets";
       const count = state.secrets.length;
-      els.viewMeta.textContent = count + " secret" + (count === 1 ? "" : "s") + " · write-only values";
+      els.viewMeta.textContent = count + " secret" + (count === 1 ? "" : "s") + " · local vault.enc & Bitwarden Free";
       const btn = el("button", "btn btn-primary", "Add secret");
       btn.type = "button";
       btn.addEventListener("click", openAddSecretDrawer);
@@ -263,22 +281,33 @@
       btn.type = "button";
       btn.addEventListener("click", openAddProfileDrawer);
       els.headerActions.appendChild(btn);
+    } else if (state.view === "approvals") {
+      els.viewTitle.textContent = "Human Approvals";
+      els.viewMeta.textContent = "Approve or deny blind actions (ask) and one-time break-glass raw reads (ask_raw)";
     } else if (state.view === "audit") {
       els.viewTitle.textContent = "Agentic Audit";
-      els.viewMeta.textContent = "Tamper-evident SHA-256 ledger of broker calls, host checks, and redactions";
+      els.viewMeta.textContent = "Tamper-evident SHA-256 ledger anchored in vault.enc";
     } else if (state.view === "export") {
       els.viewTitle.textContent = "Export & Backup";
       els.viewMeta.textContent = "Portable PBKDF2-SHA512 + AES-256-GCM bundles and safe metadata inventory";
+    } else if (state.view === "settings") {
+      els.viewTitle.textContent = "Settings";
+      els.viewMeta.textContent = "Bitwarden Free CLI, optional Telegram approvals, and remote Cloudflare Access URL";
     }
   }
 
   async function loadHealth() {
     try {
       const data = await apiFetch("/api/health");
-      els.daemonStatus.textContent = "v" + (data.version || "0.1.0") + " · " + (data.status || "ok");
+      els.daemonStatus.textContent = "v" + (data.version || "0.2.0") + " · " + (data.status || "ok");
       els.healthDot.className = "status-dot is-ok";
       if (data.bindAddress) {
         els.bindLabel.textContent = data.bindAddress;
+      }
+      const pending = data.pendingApprovalsCount || 0;
+      if (els.navApprovalsBadge) {
+        els.navApprovalsBadge.textContent = String(pending);
+        els.navApprovalsBadge.classList.toggle("hidden", pending === 0);
       }
     } catch (err) {
       if (err && err.message === "Unauthorized") {
@@ -347,7 +376,7 @@
       const td = el("td", "table-empty", state.secrets.length === 0
         ? "No secrets stored yet. Add your first secret handle."
         : "No secrets match the active filter.");
-      td.colSpan = 7;
+      td.colSpan = 8;
       tr.appendChild(td);
       els.secretsTbody.appendChild(tr);
       return;
@@ -365,21 +394,43 @@
       handleTd.appendChild(stack);
       tr.appendChild(handleTd);
 
+      const backendTd = el("td");
+      const backendStack = el("div", "cell-stack");
+      const isBw = String(s.backend || "Local").toLowerCase() === "bitwarden";
+      backendStack.appendChild(el("span", isBw ? "badge badge-allow" : "badge badge-neutral", isBw ? "Bitwarden" : "vault.enc"));
+      if (isBw && s.externalRef) {
+        backendStack.appendChild(el("span", "cell-sub mono", s.externalRef));
+      }
+      backendTd.appendChild(backendStack);
+      tr.appendChild(backendTd);
+
       const scopesTd = el("td");
       scopesTd.appendChild(makeChipList(s.scopes, false));
       tr.appendChild(scopesTd);
 
       const hostsTd = el("td");
-      hostsTd.appendChild(makeChipList(s.allowedHosts, true));
+      const hostStack = el("div", "cell-stack");
+      hostStack.appendChild(makeChipList(s.allowedHosts, true));
+      if ((s.allowedMethods && s.allowedMethods.length) || (s.allowedPaths && s.allowedPaths.length)) {
+        const ruleText = [
+          s.allowedMethods && s.allowedMethods.length ? s.allowedMethods.join(",") : "*",
+          s.allowedPaths && s.allowedPaths.length ? s.allowedPaths.join(", ") : "/**"
+        ].join(" ");
+        hostStack.appendChild(el("span", "cell-sub mono", ruleText));
+      }
+      hostsTd.appendChild(hostStack);
       tr.appendChild(hostsTd);
 
-      const rawTd = el("td");
-      rawTd.appendChild(el(
-        "span",
-        s.allowRawRead ? "badge badge-redact" : "badge badge-neutral",
-        s.allowRawRead ? "Allowed" : "Blocked"
-      ));
-      tr.appendChild(rawTd);
+      const aprTd = el("td");
+      const aprChips = el("div", "chip-list");
+      if (s.requireApproval) aprChips.appendChild(el("span", "badge badge-redact", "Ask"));
+      if (s.allowApprovalRawRead) aprChips.appendChild(el("span", "badge badge-redact", "Raw-Ask"));
+      if (s.allowRawRead) aprChips.appendChild(el("span", "badge badge-deny", "Raw-Auto"));
+      if (!s.requireApproval && !s.allowApprovalRawRead && !s.allowRawRead) {
+        aprChips.appendChild(el("span", "badge badge-neutral", "Blind auto"));
+      }
+      aprTd.appendChild(aprChips);
+      tr.appendChild(aprTd);
 
       tr.appendChild(el("td", "num", s.rotationCount ?? 0));
       tr.appendChild(el("td", "tabular muted-text", formatUtc(s.updatedAt || s.createdAt)));
@@ -387,15 +438,17 @@
       const actTd = el("td", "col-actions");
       const actions = el("div", "row-actions");
 
-      const rotateBtn = el("button", "btn btn-ghost btn-sm", "Rotate");
-      rotateBtn.type = "button";
-      rotateBtn.addEventListener("click", () => openRotateSecretDrawer(s));
+      if (!isBw) {
+        const rotateBtn = el("button", "btn btn-ghost btn-sm", "Rotate");
+        rotateBtn.type = "button";
+        rotateBtn.addEventListener("click", () => openRotateSecretDrawer(s));
+        actions.appendChild(rotateBtn);
+      }
 
       const delBtn = el("button", "btn btn-danger-ghost btn-sm", "Delete");
       delBtn.type = "button";
       delBtn.addEventListener("click", () => openDeleteSecretDrawer(s));
 
-      actions.appendChild(rotateBtn);
       actions.appendChild(delBtn);
       actTd.appendChild(actions);
       tr.appendChild(actTd);
@@ -427,7 +480,7 @@
     openDrawer("Add secret", (container) => {
       const form = el("form", "form-stack");
 
-      const notice = el("div", "notice-box", "Secret values are encrypted immediately with AES-256-GCM and never returned to the web UI.");
+      const notice = el("div", "notice-box", "Choose Local (AES-256-GCM vault.enc) or Bitwarden Free (bw:// reference, value stays in Bitwarden). Values are never returned to the browser.");
       form.appendChild(notice);
 
       const nameInput = el("input", "input mono");
@@ -437,13 +490,40 @@
       nameInput.autocomplete = "off";
       form.appendChild(makeField("Secret handle", nameInput, "Letters, digits, hyphens, or underscores."));
 
+      const backendSelect = el("select", "select");
+      backendSelect.id = "new-secret-backend";
+      const optLocal = el("option", "", "Local encrypted vault (vault.enc)");
+      optLocal.value = "Local";
+      const optBw = el("option", "", "Bitwarden Free (bw:// reference)");
+      optBw.value = "Bitwarden";
+      backendSelect.appendChild(optLocal);
+      backendSelect.appendChild(optBw);
+      form.appendChild(makeField("Storage backend", backendSelect));
+
       const valInput = el("input", "input mono");
       valInput.id = "new-secret-value";
       valInput.type = "password";
       valInput.required = true;
       valInput.autocomplete = "new-password";
       valInput.placeholder = "Paste secret value";
-      form.appendChild(makeField("Secret value", valInput));
+      const valGroup = makeField("Secret value", valInput);
+      form.appendChild(valGroup);
+
+      const bwRefInput = el("input", "input mono");
+      bwRefInput.id = "new-secret-bw-ref";
+      bwRefInput.placeholder = "bw://GitHub API/password or bw://Stripe/fields.API_KEY";
+      bwRefInput.autocomplete = "off";
+      const bwGroup = makeField("Bitwarden reference", bwRefInput, "Format: bw://<item-name-or-id>/password | username | notes | totp | fields.<Name>");
+      bwGroup.classList.add("hidden");
+      form.appendChild(bwGroup);
+
+      backendSelect.addEventListener("change", () => {
+        const isBw = backendSelect.value === "Bitwarden";
+        valGroup.classList.toggle("hidden", isBw);
+        bwGroup.classList.toggle("hidden", !isBw);
+        valInput.required = !isBw;
+        bwRefInput.required = isBw;
+      });
 
       const scopesInput = el("input", "input");
       scopesInput.id = "new-secret-scopes";
@@ -456,6 +536,16 @@
       hostsInput.placeholder = "api.github.com, *.example.internal";
       form.appendChild(makeField("Allowed hosts for HTTP injection", hostsInput, "Empty blocks hasp_http injection for this secret."));
 
+      const methodsInput = el("input", "input mono");
+      methodsInput.id = "new-secret-methods";
+      methodsInput.placeholder = "GET, POST (optional; blank = any)";
+      form.appendChild(makeField("Allowed HTTP methods (optional)", methodsInput));
+
+      const pathsInput = el("input", "input mono");
+      pathsInput.id = "new-secret-paths";
+      pathsInput.placeholder = "/repos/myorg/** (optional; blank = any)";
+      form.appendChild(makeField("Allowed URL path globs (optional)", pathsInput, "Blocks '..', '%2F', '%5C', and '%25' automatically."));
+
       const envInput = el("input", "input mono");
       envInput.id = "new-secret-env";
       envInput.placeholder = "GITHUB_TOKEN";
@@ -466,13 +556,14 @@
       descInput.placeholder = "Short purpose note";
       form.appendChild(makeField("Description (optional)", descInput));
 
-      const rawLabel = el("label", "checkbox-option");
-      const rawCb = document.createElement("input");
-      rawCb.type = "checkbox";
-      rawCb.id = "new-secret-raw";
-      rawLabel.appendChild(rawCb);
-      rawLabel.appendChild(el("span", "", "Allow raw read via hasp_get (requires profile opt-in too)"));
-      form.appendChild(rawLabel);
+      const aprChecks = el("div", "checkbox-group");
+      const askCb = makeCheckbox("new-secret-ask", "Require human approval on each blind use (ask)", false);
+      const rawAskCb = makeCheckbox("new-secret-raw-ask", "Allow one-time human-approved raw read (break-glass)", false);
+      const rawCb = makeCheckbox("new-secret-raw", "Allow automatic raw read via hasp_get (requires profile opt-in)", false);
+      aprChecks.appendChild(askCb.label);
+      aprChecks.appendChild(rawAskCb.label);
+      aprChecks.appendChild(rawCb.label);
+      form.appendChild(aprChecks);
 
       const errBox = el("p", "form-error hidden");
       form.appendChild(errBox);
@@ -492,20 +583,27 @@
         errBox.classList.add("hidden");
         submitBtn.disabled = true;
         try {
+          const isBw = backendSelect.value === "Bitwarden";
           await apiFetch("/api/secrets", {
             method: "POST",
             json: {
               name: nameInput.value.trim(),
-              value: valInput.value,
+              backend: backendSelect.value,
+              value: isBw ? "" : valInput.value,
+              externalRef: isBw ? bwRefInput.value.trim() : null,
               description: descInput.value.trim(),
               scopes: parseCsvList(scopesInput.value),
               allowedHosts: parseCsvList(hostsInput.value),
+              allowedMethods: parseCsvList(methodsInput.value),
+              allowedPaths: parseCsvList(pathsInput.value),
               envVarName: envInput.value.trim() || null,
-              allowRawRead: rawCb.checked,
+              requireApproval: askCb.input.checked,
+              allowApprovalRawRead: rawAskCb.input.checked,
+              allowRawRead: rawCb.input.checked,
             },
           });
           closeDrawer();
-          showToast("Stored secret handle " + nameInput.value.trim() + ".", "ok");
+          showToast("Stored secret handle " + nameInput.value.trim() + " (" + backendSelect.value + ").", "ok");
           await loadSecrets();
         } catch (err) {
           errBox.textContent = err.message;
@@ -721,10 +819,15 @@
       rpmInput.value = "60";
       form.appendChild(makeField("Rate limit (requests per minute)", rpmInput));
 
+      const execCmdsInput = el("input", "input mono");
+      execCmdsInput.id = "new-profile-exec-cmds";
+      execCmdsInput.placeholder = "gh, git, curl (optional; blank = any if exec enabled)";
+      form.appendChild(makeField("Allowed exec binaries (optional)", execCmdsInput, "Restrict hasp_exec to specific executable basenames (never sh/python)."));
+
       const permGroup = el("div", "checkbox-group");
       const httpCb = makeCheckbox("new-profile-http", "Allow HTTP injection (hasp_http)", true);
       const execCb = makeCheckbox("new-profile-exec", "Allow subprocess env injection (hasp_exec)", false);
-      const rawCb = makeCheckbox("new-profile-raw", "Allow raw secret read (hasp_get)", false);
+      const rawCb = makeCheckbox("new-profile-raw", "Allow automatic raw secret read (hasp_get)", false);
       permGroup.appendChild(httpCb.label);
       permGroup.appendChild(execCb.label);
       permGroup.appendChild(rawCb.label);
@@ -756,6 +859,7 @@
               allowHttp: httpCb.input.checked,
               allowExec: execCb.input.checked,
               allowRawRead: rawCb.input.checked,
+              allowedExecCommands: parseCsvList(execCmdsInput.value),
               maxRequestsPerMinute: Number.parseInt(rpmInput.value, 10) || 60,
             },
           });
@@ -1132,6 +1236,276 @@
     return btoa(binary);
   }
 
+  /* ================= Approvals & Settings & One-Time Request Page ================= */
+
+  async function loadApprovals() {
+    if (!els.approvalsTbody) return;
+    try {
+      const pendingOnly = els.approvalsPendingOnly && els.approvalsPendingOnly.checked;
+      const list = await apiFetch("/api/approvals?pendingOnly=" + (pendingOnly ? "true" : "false"));
+      renderApprovals(Array.isArray(list) ? list : []);
+      await loadHealth();
+    } catch (err) {
+      if (err.message !== "Unauthorized") {
+        showToast("Failed to load approvals: " + err.message, "err");
+      }
+    }
+  }
+
+  function renderApprovals(list) {
+    els.approvalsTbody.textContent = "";
+    if (list.length === 0) {
+      const tr = el("tr");
+      const td = el("td", "table-empty", "No approval requests.");
+      td.colSpan = 7;
+      tr.appendChild(td);
+      els.approvalsTbody.appendChild(tr);
+      return;
+    }
+
+    for (const req of list) {
+      const tr = el("tr");
+      tr.appendChild(el("td", "mono", req.agentProfile));
+
+      const typeTd = el("td");
+      typeTd.appendChild(el(
+        "span",
+        req.isRawRead ? "badge badge-deny" : "badge badge-redact",
+        req.isRawRead ? "RAW READ" : "BLIND " + String(req.action || "").toUpperCase()
+      ));
+      tr.appendChild(typeTd);
+
+      tr.appendChild(el("td", "mono", req.secretName));
+
+      const detailTd = el("td");
+      const stack = el("div", "cell-stack");
+      if (req.targetHost) {
+        stack.appendChild(el("span", "mono", (req.httpMethod ? req.httpMethod + " " : "") + req.targetHost + (req.targetPath || "")));
+      }
+      if (req.reason) {
+        stack.appendChild(el("span", "cell-sub", "Agent reason: " + req.reason));
+      }
+      if (!req.targetHost && !req.reason) {
+        stack.appendChild(el("span", "muted-text", "-"));
+      }
+      detailTd.appendChild(stack);
+      tr.appendChild(detailTd);
+
+      const stTd = el("td");
+      const st = String(req.status || "Pending");
+      const stCls = st === "Approved" ? "badge badge-allow" : (st === "Pending" ? "badge badge-redact" : "badge badge-deny");
+      stTd.appendChild(el("span", stCls, st));
+      tr.appendChild(stTd);
+
+      tr.appendChild(el("td", "tabular muted-text", formatUtc(req.expiresAt)));
+
+      const actTd = el("td", "col-actions");
+      if (st === "Pending") {
+        const rowAct = el("div", "row-actions");
+        const okBtn = el("button", "btn btn-primary btn-sm", "Approve");
+        okBtn.type = "button";
+        okBtn.addEventListener("click", () => decideApproval(req.id, true));
+
+        const noBtn = el("button", "btn btn-danger-ghost btn-sm", "Deny");
+        noBtn.type = "button";
+        noBtn.addEventListener("click", () => decideApproval(req.id, false));
+
+        rowAct.appendChild(okBtn);
+        rowAct.appendChild(noBtn);
+        actTd.appendChild(rowAct);
+      } else {
+        actTd.appendChild(el("span", "muted-text", req.decidedBy || "-"));
+      }
+      tr.appendChild(actTd);
+      els.approvalsTbody.appendChild(tr);
+    }
+  }
+
+  async function decideApproval(id, approve) {
+    try {
+      await apiFetch("/api/approvals/" + encodeURIComponent(id) + "/decide", {
+        method: "POST",
+        json: { approve },
+      });
+      showToast(approve ? "Approved request." : "Denied request.", "ok");
+      await loadApprovals();
+    } catch (err) {
+      showToast("Decision failed: " + err.message, "err");
+    }
+  }
+
+  async function loadSettings() {
+    try {
+      const [settings, bwStatus] = await Promise.all([
+        apiFetch("/api/settings"),
+        apiFetch("/api/bitwarden/status"),
+      ]);
+      if (settings) {
+        els.publicUrlInput.value = settings.publicBaseUrl || "";
+        const tg = settings.telegram || {};
+        els.tgEnabled.checked = Boolean(tg.enabled);
+        els.tgChatId.value = tg.chatId || "";
+        els.tgTokenHint.textContent = tg.hasBotToken
+          ? "Bot token: stored encrypted in vault.enc"
+          : "Bot token: not configured";
+      }
+      if (bwStatus) {
+        els.bwStatusBox.textContent = bwStatus.available
+          ? "Bitwarden CLI status: " + bwStatus.status + (bwStatus.userEmail ? " (" + bwStatus.userEmail + ")" : "") +
+            " · Server: " + (bwStatus.serverUrl || "bitwarden.com") +
+            " · Stored session: " + (bwStatus.hasStoredSession ? "yes" : "no")
+          : "Bitwarden CLI unavailable: " + (bwStatus.errorMessage || "install 'bw' CLI and unlock vault");
+      }
+    } catch (err) {
+      if (err.message !== "Unauthorized") {
+        showToast("Failed to load settings: " + err.message, "err");
+      }
+    }
+  }
+
+  function openKillswitchDrawer() {
+    openDrawer("Emergency Killswitch", (container) => {
+      const box = el("div", "form-stack");
+      box.appendChild(el(
+        "div",
+        "notice-box",
+        "Revoke ALL active agent profiles immediately? Every agent HASP_TOKEN will stop working at once. Stored secrets remain intact."
+      ));
+      const actions = el("div", "form-actions");
+      const cancelBtn = el("button", "btn btn-ghost", "Cancel");
+      cancelBtn.type = "button";
+      cancelBtn.addEventListener("click", closeDrawer);
+      const goBtn = el("button", "btn btn-primary", "Revoke all tokens");
+      goBtn.type = "button";
+      goBtn.addEventListener("click", async () => {
+        goBtn.disabled = true;
+        try {
+          const res = await apiFetch("/api/profiles/revoke-all", { method: "POST" });
+          closeDrawer();
+          showToast("Killswitch executed: revoked " + (res.revokedCount ?? 0) + " profile(s).", "ok");
+          await loadProfiles();
+        } catch (err) {
+          showToast("Killswitch failed: " + err.message, "err");
+          goBtn.disabled = false;
+        }
+      });
+      actions.appendChild(cancelBtn);
+      actions.appendChild(goBtn);
+      box.appendChild(actions);
+      container.appendChild(box);
+    });
+  }
+
+  async function initOneTimeRequestPage(token) {
+    const shell = document.querySelector(".app-shell");
+    if (shell) shell.classList.add("hidden");
+    els.authGate.classList.add("hidden");
+    els.requestPage.classList.remove("hidden");
+
+    const titleEl = document.getElementById("req-title");
+    const metaEl = document.getElementById("req-meta");
+    const formEl = document.getElementById("req-form");
+    const doneEl = document.getElementById("req-done");
+    const errEl = document.getElementById("req-error");
+    const backendEl = document.getElementById("req-backend");
+    const localWrap = document.getElementById("req-local-wrap");
+    const bwWrap = document.getElementById("req-bw-wrap");
+    const valueEl = document.getElementById("req-value");
+    const bwRefEl = document.getElementById("req-bw-ref");
+    const hostsEl = document.getElementById("req-hosts");
+    const methodsEl = document.getElementById("req-methods");
+    const pathsEl = document.getElementById("req-paths");
+    const reqAprEl = document.getElementById("req-require-approval");
+    const rawAprEl = document.getElementById("req-allow-raw-approval");
+    const declineBtn = document.getElementById("req-decline");
+    const submitBtn = document.getElementById("req-submit");
+
+    backendEl.addEventListener("change", () => {
+      const isBw = backendEl.value === "Bitwarden";
+      localWrap.classList.toggle("hidden", isBw);
+      bwWrap.classList.toggle("hidden", !isBw);
+    });
+
+    try {
+      const res = await fetch("/request-api/" + encodeURIComponent(token), { credentials: "same-origin" });
+      const data = await safeReadJson(res);
+      if (!res.ok || !data) {
+        metaEl.textContent = (data && data.error) || "This secret request link is invalid or has expired.";
+        return;
+      }
+
+      titleEl.textContent = "Store secret: " + data.secretName;
+      if (data.status !== "Pending") {
+        metaEl.textContent = "This request is already " + data.status + " and cannot be submitted again.";
+        return;
+      }
+
+      metaEl.textContent =
+        "Requested by agent '" + data.agentProfile + "' · Scopes: " + (data.scopes || []).join(", ") +
+        " · Expires: " + formatUtc(data.expiresAt) +
+        " · Agent-authored reason (untrusted text): " + (data.reason || "-");
+
+      hostsEl.value = (data.allowedHosts || []).join(", ");
+      methodsEl.value = (data.allowedMethods || []).join(", ");
+      pathsEl.value = (data.allowedPaths || []).join(", ");
+      formEl.classList.remove("hidden");
+
+      declineBtn.addEventListener("click", async () => {
+        declineBtn.disabled = true;
+        submitBtn.disabled = true;
+        await fetch("/request-api/" + encodeURIComponent(token) + "/decline", {
+          method: "POST",
+          headers: { "X-Hasp-Request": "1" },
+          credentials: "same-origin",
+        });
+        formEl.classList.add("hidden");
+        doneEl.textContent = "Request declined. No secret was stored.";
+        doneEl.className = "inline-result is-err";
+      });
+
+      formEl.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        errEl.classList.add("hidden");
+        submitBtn.disabled = true;
+        try {
+          const isBw = backendEl.value === "Bitwarden";
+          const r = await fetch("/request-api/" + encodeURIComponent(token) + "/submit", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Hasp-Request": "1",
+            },
+            credentials: "same-origin",
+            body: JSON.stringify({
+              backend: backendEl.value,
+              value: isBw ? "" : valueEl.value,
+              externalRef: isBw ? bwRefEl.value.trim() : null,
+              allowedHosts: parseCsvList(hostsEl.value),
+              allowedMethods: parseCsvList(methodsEl.value),
+              allowedPaths: parseCsvList(pathsEl.value),
+              requireApproval: reqAprEl.checked,
+              allowApprovalRawRead: rawAprEl.checked,
+            }),
+          });
+          const body = await safeReadJson(r);
+          if (!r.ok) {
+            throw new Error((body && body.error) || "Failed to store secret.");
+          }
+          valueEl.value = "";
+          formEl.classList.add("hidden");
+          doneEl.textContent = "Saved '" + data.secretName + "' to Hasp (" + backendEl.value + "). You can close this tab and return to your agent.";
+          doneEl.className = "inline-result is-ok";
+        } catch (err) {
+          errEl.textContent = err.message;
+          errEl.classList.remove("hidden");
+          submitBtn.disabled = false;
+        }
+      });
+    } catch (err) {
+      metaEl.textContent = "Error loading request: " + err.message;
+    }
+  }
+
   /* ================= Event Wiring ================= */
 
   function bindEvents() {
@@ -1176,6 +1550,90 @@
 
     els.profileSearch.addEventListener("input", renderProfiles);
     document.getElementById("btn-refresh-profiles").addEventListener("click", loadProfiles);
+    const killBtn = document.getElementById("btn-killswitch-profiles");
+    if (killBtn) killBtn.addEventListener("click", openKillswitchDrawer);
+
+    const refAprBtn = document.getElementById("btn-refresh-approvals");
+    if (refAprBtn) refAprBtn.addEventListener("click", loadApprovals);
+    if (els.approvalsPendingOnly) els.approvalsPendingOnly.addEventListener("change", loadApprovals);
+
+    if (els.bwSessionForm) {
+      els.bwSessionForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const session = els.bwSessionInput.value.trim();
+        if (!session) return;
+        try {
+          await apiFetch("/api/bitwarden/session", { method: "POST", json: { session } });
+          els.bwSessionInput.value = "";
+          showToast("Stored encrypted BW_SESSION in vault.enc.", "ok");
+          await loadSettings();
+        } catch (err) {
+          showToast("Failed: " + err.message, "err");
+        }
+      });
+      document.getElementById("btn-bw-sync").addEventListener("click", async () => {
+        try {
+          await apiFetch("/api/bitwarden/sync", { method: "POST" });
+          showToast("Bitwarden vault synced.", "ok");
+          await loadSettings();
+        } catch (err) {
+          showToast("Sync failed: " + err.message, "err");
+        }
+      });
+      document.getElementById("btn-bw-clear").addEventListener("click", async () => {
+        try {
+          await apiFetch("/api/bitwarden/session", { method: "POST", json: { clear: true } });
+          showToast("Cleared stored Bitwarden session.", "ok");
+          await loadSettings();
+        } catch (err) {
+          showToast("Failed: " + err.message, "err");
+        }
+      });
+    }
+
+    if (els.tgSettingsForm) {
+      els.tgSettingsForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        try {
+          await apiFetch("/api/settings/telegram", {
+            method: "POST",
+            json: {
+              enabled: els.tgEnabled.checked,
+              chatId: els.tgChatId.value.trim(),
+              botToken: els.tgBotToken.value.trim() || null,
+            },
+          });
+          els.tgBotToken.value = "";
+          showToast(els.tgEnabled.checked ? "Telegram approvals enabled." : "Telegram approvals disabled.", "ok");
+          await loadSettings();
+        } catch (err) {
+          showToast("Telegram update failed: " + err.message, "err");
+        }
+      });
+      document.getElementById("btn-tg-test").addEventListener("click", async () => {
+        try {
+          const res = await apiFetch("/api/settings/telegram/test", { method: "POST" });
+          showToast((res && res.message) || "Test message sent.", "ok");
+        } catch (err) {
+          showToast("Telegram test failed: " + err.message, "err");
+        }
+      });
+    }
+
+    if (els.publicUrlForm) {
+      els.publicUrlForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        try {
+          await apiFetch("/api/settings/public-url", {
+            method: "POST",
+            json: { publicBaseUrl: els.publicUrlInput.value.trim() || null },
+          });
+          showToast("Saved public base URL.", "ok");
+        } catch (err) {
+          showToast("Failed: " + err.message, "err");
+        }
+      });
+    }
 
     document.getElementById("btn-copy-token").addEventListener("click", async () => {
       try {
@@ -1230,6 +1688,11 @@
 
   async function init() {
     initTheme();
+    const reqMatch = window.location.pathname.match(/^\/request\/([^/]+)$/);
+    if (reqMatch) {
+      await initOneTimeRequestPage(decodeURIComponent(reqMatch[1]));
+      return;
+    }
     bindEvents();
     renderHeader();
     updateExportModeUi();

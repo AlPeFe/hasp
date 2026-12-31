@@ -26,6 +26,8 @@ public sealed class VaultStore : IDisposable
     private readonly byte[]? _passphraseSalt;
     private readonly int _passphraseIterations;
     private readonly Dictionary<string, SecretEntry> _secrets;
+    private readonly Dictionary<string, string> _systemSecrets;
+    private AuditAnchor? _auditAnchor;
     private bool _disposed;
 
     public string VaultDirectory { get; }
@@ -41,7 +43,9 @@ public sealed class VaultStore : IDisposable
         byte[] masterKey,
         byte[]? passphraseSalt,
         int passphraseIterations,
-        Dictionary<string, SecretEntry> secrets)
+        Dictionary<string, SecretEntry> secrets,
+        Dictionary<string, string>? systemSecrets = null,
+        AuditAnchor? auditAnchor = null)
     {
         VaultDirectory = vaultDirectory;
         VaultFilePath = vaultFilePath;
@@ -52,6 +56,8 @@ public sealed class VaultStore : IDisposable
         _passphraseSalt = passphraseSalt;
         _passphraseIterations = passphraseIterations;
         _secrets = secrets;
+        _systemSecrets = systemSecrets ?? new Dictionary<string, string>(StringComparer.Ordinal);
+        _auditAnchor = auditAnchor;
     }
 
     public static VaultStore InitializeWithKeyFile(string directory, bool overwrite = false)
@@ -165,7 +171,7 @@ public sealed class VaultStore : IDisposable
             var payloadKey = VaultCrypto.DeriveSubkey(masterKey, VaultCrypto.PurposeVaultPayload);
             try
             {
-                var secrets = DecryptVaultPayload(payloadKey, header, envelope);
+                var (secrets, systemSecrets, anchor) = DecryptVaultPayload(payloadKey, header, envelope);
                 return new VaultStore(
                     fullDir,
                     fullVault,
@@ -174,7 +180,9 @@ public sealed class VaultStore : IDisposable
                     masterKey,
                     passphraseSalt: null,
                     passphraseIterations: 0,
-                    secrets: secrets);
+                    secrets: secrets,
+                    systemSecrets: systemSecrets,
+                    auditAnchor: anchor);
             }
             finally
             {
@@ -218,7 +226,7 @@ public sealed class VaultStore : IDisposable
             var payloadKey = VaultCrypto.DeriveSubkey(masterKey, VaultCrypto.PurposeVaultPayload);
             try
             {
-                var secrets = DecryptVaultPayload(payloadKey, header, envelope);
+                var (secrets, systemSecrets, anchor) = DecryptVaultPayload(payloadKey, header, envelope);
                 return new VaultStore(
                     fullDir,
                     fullVault,
@@ -227,7 +235,9 @@ public sealed class VaultStore : IDisposable
                     masterKey,
                     passphraseSalt: salt,
                     passphraseIterations: iterations,
-                    secrets: secrets);
+                    secrets: secrets,
+                    systemSecrets: systemSecrets,
+                    auditAnchor: anchor);
             }
             finally
             {
@@ -288,14 +298,37 @@ public sealed class VaultStore : IDisposable
         IEnumerable<string>? allowedHosts = null,
         bool allowRawRead = false,
         string? envVarName = null,
-        IEnumerable<string>? tags = null)
+        IEnumerable<string>? tags = null,
+        SecretBackend backend = SecretBackend.Local,
+        string? externalRef = null,
+        IEnumerable<string>? allowedMethods = null,
+        IEnumerable<string>? allowedPaths = null,
+        bool requireApproval = false,
+        bool allowApprovalRawRead = false)
     {
         var validName = NameValidation.ValidateSecretName(name);
-        ArgumentNullException.ThrowIfNull(value);
+        if (backend == SecretBackend.Local)
+        {
+            ArgumentNullException.ThrowIfNull(value);
+        }
+        else
+        {
+            if (string.IsNullOrWhiteSpace(externalRef))
+            {
+                throw new ArgumentException($"External reference is required when backend is '{backend}'.", nameof(externalRef));
+            }
+
+            // Never duplicate external backend values inside vault.enc.
+            value = string.Empty;
+        }
+
         var validEnvVar = NameValidation.ValidateEnvVarName(envVarName);
         var normScopes = NameValidation.NormalizeScopes(scopes, defaultToShared: true);
         var normHosts = NameValidation.NormalizeAllowedHosts(allowedHosts);
         var normTags = NameValidation.NormalizeTags(tags);
+        var normMethods = NameValidation.NormalizeAllowedMethods(allowedMethods);
+        var normPaths = NameValidation.NormalizeAllowedPaths(allowedPaths);
+        var normExternalRef = string.IsNullOrWhiteSpace(externalRef) ? null : externalRef.Trim();
 
         lock (_sync)
         {
@@ -305,7 +338,10 @@ public sealed class VaultStore : IDisposable
             SecretEntry entry;
             if (_secrets.TryGetValue(validName, out var existing))
             {
-                var valueChanged = !VaultCrypto.FixedTimeEqualsUtf8(existing.Value, value);
+                var valueChanged = backend == SecretBackend.Local
+                    ? !VaultCrypto.FixedTimeEqualsUtf8(existing.Value, value)
+                    : !string.Equals(existing.ExternalRef, normExternalRef, StringComparison.Ordinal);
+
                 entry = existing with
                 {
                     Value = value,
@@ -316,7 +352,13 @@ public sealed class VaultStore : IDisposable
                     EnvVarName = validEnvVar,
                     Tags = normTags,
                     UpdatedAt = now,
-                    RotationCount = valueChanged ? existing.RotationCount + 1 : existing.RotationCount
+                    RotationCount = valueChanged ? existing.RotationCount + 1 : existing.RotationCount,
+                    Backend = backend,
+                    ExternalRef = normExternalRef,
+                    AllowedMethods = normMethods,
+                    AllowedPaths = normPaths,
+                    RequireApproval = requireApproval,
+                    AllowApprovalRawRead = allowApprovalRawRead
                 };
             }
             else
@@ -332,12 +374,98 @@ public sealed class VaultStore : IDisposable
                     Tags: normTags,
                     CreatedAt: now,
                     UpdatedAt: now,
-                    RotationCount: 0);
+                    RotationCount: 0,
+                    Backend: backend,
+                    ExternalRef: normExternalRef,
+                    AllowedMethods: normMethods,
+                    AllowedPaths: normPaths,
+                    RequireApproval: requireApproval,
+                    AllowApprovalRawRead: allowApprovalRawRead);
             }
 
             _secrets[validName] = entry;
             SaveLocked();
             return entry.ToMetadata();
+        }
+    }
+
+    public AuditAnchor? GetAuditAnchor()
+    {
+        lock (_sync)
+        {
+            ThrowIfDisposed();
+            return _auditAnchor;
+        }
+    }
+
+    public void SetAuditAnchor(long lastSeq, string lastHash)
+    {
+        if (lastSeq < 0 || string.IsNullOrWhiteSpace(lastHash))
+        {
+            return;
+        }
+
+        lock (_sync)
+        {
+            ThrowIfDisposed();
+            if (_auditAnchor is not null &&
+                _auditAnchor.LastSeq == lastSeq &&
+                string.Equals(_auditAnchor.LastHash, lastHash, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            _auditAnchor = new AuditAnchor(lastSeq, lastHash, DateTimeOffset.UtcNow);
+            SaveLocked();
+        }
+    }
+
+    public void SetSystemSecret(string key, string value)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(key);
+        ArgumentNullException.ThrowIfNull(value);
+
+        lock (_sync)
+        {
+            ThrowIfDisposed();
+            _systemSecrets[key.Trim()] = value;
+            SaveLocked();
+        }
+    }
+
+    public string? GetSystemSecret(string key)
+    {
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            return null;
+        }
+
+        lock (_sync)
+        {
+            ThrowIfDisposed();
+            return _systemSecrets.TryGetValue(key.Trim(), out var val) ? val : null;
+        }
+    }
+
+    public bool HasSystemSecret(string key) => !string.IsNullOrEmpty(GetSystemSecret(key));
+
+    public bool RemoveSystemSecret(string key)
+    {
+        if (string.IsNullOrWhiteSpace(key))
+        {
+            return false;
+        }
+
+        lock (_sync)
+        {
+            ThrowIfDisposed();
+            if (!_systemSecrets.Remove(key.Trim()))
+            {
+                return false;
+            }
+
+            SaveLocked();
+            return true;
         }
     }
 
@@ -496,13 +624,21 @@ public sealed class VaultStore : IDisposable
             ThrowIfDisposed();
             var raw = File.ReadAllBytes(VaultFilePath);
             var (_, header, envelope, _, _) = ParseVaultFile(raw);
-            var loaded = DecryptVaultPayload(_payloadKey, header, envelope);
+            var (loaded, sysSecrets, anchor) = DecryptVaultPayload(_payloadKey, header, envelope);
 
             _secrets.Clear();
             foreach (var (key, value) in loaded)
             {
                 _secrets[key] = value;
             }
+
+            _systemSecrets.Clear();
+            foreach (var (k, v) in sysSecrets)
+            {
+                _systemSecrets[k] = v;
+            }
+
+            _auditAnchor = anchor;
         }
     }
 
@@ -542,9 +678,11 @@ public sealed class VaultStore : IDisposable
     private void SaveLocked()
     {
         var doc = new VaultPayloadDocument(
-            Version: 1,
+            Version: 2,
             UpdatedAt: DateTimeOffset.UtcNow,
-            Secrets: _secrets.Values.OrderBy(static s => s.Name, StringComparer.Ordinal).ToArray());
+            Secrets: _secrets.Values.OrderBy(static s => s.Name, StringComparer.Ordinal).ToArray(),
+            SystemSecrets: _systemSecrets.Count == 0 ? null : new Dictionary<string, string>(_systemSecrets, StringComparer.Ordinal),
+            AuditAnchor: _auditAnchor);
 
         var plaintext = JsonSerializer.SerializeToUtf8Bytes(doc, HaspJson.Compact);
         try
@@ -638,7 +776,7 @@ public sealed class VaultStore : IDisposable
         throw new CryptographicException($"Unknown vault encryption mode: {mode}.");
     }
 
-    private static Dictionary<string, SecretEntry> DecryptVaultPayload(
+    private static (Dictionary<string, SecretEntry> Secrets, Dictionary<string, string> SystemSecrets, AuditAnchor? Anchor) DecryptVaultPayload(
         ReadOnlySpan<byte> payloadKey,
         ReadOnlySpan<byte> header,
         ReadOnlySpan<byte> envelope)
@@ -655,7 +793,11 @@ public sealed class VaultStore : IDisposable
                 dict[entry.Name] = entry;
             }
 
-            return dict;
+            var sys = doc.SystemSecrets is null
+                ? new Dictionary<string, string>(StringComparer.Ordinal)
+                : new Dictionary<string, string>(doc.SystemSecrets, StringComparer.Ordinal);
+
+            return (dict, sys, doc.AuditAnchor);
         }
         finally
         {
@@ -711,5 +853,7 @@ public sealed class VaultStore : IDisposable
     private sealed record VaultPayloadDocument(
         int Version,
         DateTimeOffset UpdatedAt,
-        SecretEntry[] Secrets);
+        SecretEntry[] Secrets,
+        Dictionary<string, string>? SystemSecrets = null,
+        AuditAnchor? AuditAnchor = null);
 }
