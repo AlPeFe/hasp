@@ -151,16 +151,29 @@ haspd \
 
 ## MCP Setup (Local or Home-Hosted via Cloudflare Access)
 
-`hasp mcp` exposes six JSON-RPC 2.0 tools:
+`hasp mcp` exposes seven JSON-RPC 2.0 tools:
 
 | Tool | Purpose |
 |---|---|
 | `hasp_list` | List visible secret handles, backends, scopes, and host/method/path rules (never values) |
 | `hasp_http` | Perform HTTP calls with server-side `{{secret:NAME}}` substitution, policy enforcement, and output redaction |
-| `hasp_exec` | Run an allowlisted binary (`--allow-commands`) with env-only injection and scrubbed stdout/stderr |
+| `hasp_exec` | Run an allowlisted binary on the `haspd` host (`--allow-commands`) with env-only injection and scrubbed stdout/stderr |
+| `hasp_local_exec` | Run a local binary on the calling host (for example `sqlcmd`, `ssh`, `psql`) using secrets leased over HTTPS from `haspd`, with env vars, ephemeral `0600` RAM files (`{{file:NAME}}`), shell blocking, and client-side redaction |
 | `hasp_get` | Raw secret read: blocked by default unless both opt in or one-time human approval (`--allow-approval-raw-read`) is granted |
 | `hasp_request_secret` | Generate a single-use browser link (`/request/<token>`) so the operator can store a missing secret without pasting it in chat |
 | `hasp_audit_summary` | Inspect hash-chain status, request totals, redactions, and anomaly flags |
+
+### Blind local CLI execution from remote hosts (`hasp run`)
+
+When an office PC or remote laptop needs to authenticate to a private database or SSH host without exposing credentials to an LLM or writing `.env` files to disk, enable `--allow-local-exec` on both the secret and the agent profile (plus optional `--allow-commands sqlcmd,ssh`):
+
+```bash
+# Inject SQL credentials as env vars into local sqlcmd (homelab haspd does not need office network access)
+hasp run --secret sql_user,sql_pwd -- sqlcmd -S sql.office.local -Q "SELECT @@VERSION"
+
+# Materialize an SSH private key as an ephemeral 0600 file in /dev/shm and shred it on exit
+hasp run --file-secret homelab_ssh_key -- ssh -i "{{file:homelab_ssh_key}}" user@host docker ps
+```
 
 To connect from any remote laptop or server to a home-hosted `haspd` behind **Cloudflare Tunnel + Cloudflare Access**:
 

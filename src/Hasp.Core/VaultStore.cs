@@ -304,7 +304,8 @@ public sealed class VaultStore : IDisposable
         IEnumerable<string>? allowedMethods = null,
         IEnumerable<string>? allowedPaths = null,
         bool requireApproval = false,
-        bool allowApprovalRawRead = false)
+        bool allowApprovalRawRead = false,
+        bool allowLocalExec = false)
     {
         var validName = NameValidation.ValidateSecretName(name);
         if (backend == SecretBackend.Local)
@@ -358,7 +359,8 @@ public sealed class VaultStore : IDisposable
                     AllowedMethods = normMethods,
                     AllowedPaths = normPaths,
                     RequireApproval = requireApproval,
-                    AllowApprovalRawRead = allowApprovalRawRead
+                    AllowApprovalRawRead = allowApprovalRawRead,
+                    AllowLocalExec = allowLocalExec
                 };
             }
             else
@@ -380,7 +382,8 @@ public sealed class VaultStore : IDisposable
                     AllowedMethods: normMethods,
                     AllowedPaths: normPaths,
                     RequireApproval: requireApproval,
-                    AllowApprovalRawRead: allowApprovalRawRead);
+                    AllowApprovalRawRead: allowApprovalRawRead,
+                    AllowLocalExec: allowLocalExec);
             }
 
             _secrets[validName] = entry;

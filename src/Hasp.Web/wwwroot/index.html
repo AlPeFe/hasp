@@ -514,6 +514,10 @@
           <input type="text" id="req-paths" class="input mono" placeholder="/v1/**" autocomplete="off" />
         </div>
         <label class="checkbox-option">
+          <input type="checkbox" id="req-allow-local-exec" />
+          <span>Allow blind local subprocess injection (hasp run / hasp_local_exec)</span>
+        </label>
+        <label class="checkbox-option">
           <input type="checkbox" id="req-require-approval" />
           <span>Require human approval before each blind use</span>
         </label>

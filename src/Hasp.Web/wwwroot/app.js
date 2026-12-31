@@ -423,10 +423,11 @@
 
       const aprTd = el("td");
       const aprChips = el("div", "chip-list");
+      if (s.allowLocalExec) aprChips.appendChild(el("span", "badge badge-allow", "Local-Exec"));
       if (s.requireApproval) aprChips.appendChild(el("span", "badge badge-redact", "Ask"));
       if (s.allowApprovalRawRead) aprChips.appendChild(el("span", "badge badge-redact", "Raw-Ask"));
       if (s.allowRawRead) aprChips.appendChild(el("span", "badge badge-deny", "Raw-Auto"));
-      if (!s.requireApproval && !s.allowApprovalRawRead && !s.allowRawRead) {
+      if (!s.allowLocalExec && !s.requireApproval && !s.allowApprovalRawRead && !s.allowRawRead) {
         aprChips.appendChild(el("span", "badge badge-neutral", "Blind auto"));
       }
       aprTd.appendChild(aprChips);
@@ -557,9 +558,11 @@
       form.appendChild(makeField("Description (optional)", descInput));
 
       const aprChecks = el("div", "checkbox-group");
+      const localExecCb = makeCheckbox("new-secret-local-exec", "Allow blind local subprocess injection (hasp run / hasp_local_exec)", false);
       const askCb = makeCheckbox("new-secret-ask", "Require human approval on each blind use (ask)", false);
       const rawAskCb = makeCheckbox("new-secret-raw-ask", "Allow one-time human-approved raw read (break-glass)", false);
       const rawCb = makeCheckbox("new-secret-raw", "Allow automatic raw read via hasp_get (requires profile opt-in)", false);
+      aprChecks.appendChild(localExecCb.label);
       aprChecks.appendChild(askCb.label);
       aprChecks.appendChild(rawAskCb.label);
       aprChecks.appendChild(rawCb.label);
@@ -600,6 +603,7 @@
               requireApproval: askCb.input.checked,
               allowApprovalRawRead: rawAskCb.input.checked,
               allowRawRead: rawCb.input.checked,
+              allowLocalExec: localExecCb.input.checked,
             },
           });
           closeDrawer();
@@ -760,8 +764,9 @@
       const perms = el("div", "chip-list");
       if (p.allowHttp) perms.appendChild(el("span", "badge badge-allow", "HTTP"));
       if (p.allowExec) perms.appendChild(el("span", "badge badge-neutral", "Exec"));
+      if (p.allowLocalExec) perms.appendChild(el("span", "badge badge-allow", "Local-Exec"));
       if (p.allowRawRead) perms.appendChild(el("span", "badge badge-redact", "Raw"));
-      if (!p.allowHttp && !p.allowExec && !p.allowRawRead) {
+      if (!p.allowHttp && !p.allowExec && !p.allowLocalExec && !p.allowRawRead) {
         perms.appendChild(el("span", "muted-text", "List only"));
       }
       permTd.appendChild(perms);
@@ -826,10 +831,12 @@
 
       const permGroup = el("div", "checkbox-group");
       const httpCb = makeCheckbox("new-profile-http", "Allow HTTP injection (hasp_http)", true);
-      const execCb = makeCheckbox("new-profile-exec", "Allow subprocess env injection (hasp_exec)", false);
+      const execCb = makeCheckbox("new-profile-exec", "Allow server subprocess env injection (hasp_exec)", false);
+      const localExecCb = makeCheckbox("new-profile-local-exec", "Allow blind local subprocess injection (hasp run / hasp_local_exec)", false);
       const rawCb = makeCheckbox("new-profile-raw", "Allow automatic raw secret read (hasp_get)", false);
       permGroup.appendChild(httpCb.label);
       permGroup.appendChild(execCb.label);
+      permGroup.appendChild(localExecCb.label);
       permGroup.appendChild(rawCb.label);
       form.appendChild(permGroup);
 
@@ -858,6 +865,7 @@
               scopes: parseCsvList(scopesInput.value),
               allowHttp: httpCb.input.checked,
               allowExec: execCb.input.checked,
+              allowLocalExec: localExecCb.input.checked,
               allowRawRead: rawCb.input.checked,
               allowedExecCommands: parseCsvList(execCmdsInput.value),
               maxRequestsPerMinute: Number.parseInt(rpmInput.value, 10) || 60,
@@ -1485,6 +1493,7 @@
               allowedPaths: parseCsvList(pathsEl.value),
               requireApproval: reqAprEl.checked,
               allowApprovalRawRead: rawAprEl.checked,
+              allowLocalExec: Boolean(document.getElementById("req-allow-local-exec")?.checked),
             }),
           });
           const body = await safeReadJson(r);

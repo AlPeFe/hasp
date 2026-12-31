@@ -17,7 +17,7 @@ public sealed record HaspWebOptions(
     string ListenAddress = "127.0.0.1:8443",
     bool AllowNonLoopback = false,
     string? AdminToken = null,
-    string Version = "0.2.0",
+    string Version = "0.3.0",
     string? PublicBaseUrl = null,
     bool EnableRemoteBroker = true,
     IBrokerRpcDispatcher? BrokerDispatcher = null,
@@ -563,7 +563,8 @@ public static class HaspWebHost
                     allowedMethods: methods,
                     allowedPaths: paths,
                     requireApproval: body.RequireApproval ?? false,
-                    allowApprovalRawRead: body.AllowApprovalRawRead ?? false);
+                    allowApprovalRawRead: body.AllowApprovalRawRead ?? false,
+                    allowLocalExec: body.AllowLocalExec ?? false);
 
                 auditLog.Append(
                     agentProfile: "human-request-page",
@@ -694,7 +695,8 @@ public static class HaspWebHost
                     allowedMethods: body.AllowedMethods,
                     allowedPaths: body.AllowedPaths,
                     requireApproval: body.RequireApproval ?? false,
-                    allowApprovalRawRead: body.AllowApprovalRawRead ?? false);
+                    allowApprovalRawRead: body.AllowApprovalRawRead ?? false,
+                    allowLocalExec: body.AllowLocalExec ?? false);
 
                 auditLog.Append(
                     agentProfile: "admin",
@@ -794,7 +796,8 @@ public static class HaspWebHost
                     allowExec: body.AllowExec ?? false,
                     allowRawRead: body.AllowRawRead ?? false,
                     maxRequestsPerMinute: body.MaxRequestsPerMinute ?? 60,
-                    allowedExecCommands: body.AllowedExecCommands);
+                    allowedExecCommands: body.AllowedExecCommands,
+                    allowLocalExec: body.AllowLocalExec ?? false);
 
                 auditLog.Append(
                     agentProfile: "admin",
@@ -1325,7 +1328,8 @@ public static class HaspWebHost
         string[]? AllowedMethods,
         string[]? AllowedPaths,
         bool? RequireApproval,
-        bool? AllowApprovalRawRead);
+        bool? AllowApprovalRawRead,
+        bool? AllowLocalExec);
 
     private sealed record RotateSecretRequest(string Value);
 
@@ -1336,7 +1340,8 @@ public static class HaspWebHost
         bool? AllowExec,
         bool? AllowRawRead,
         int? MaxRequestsPerMinute,
-        string[]? AllowedExecCommands);
+        string[]? AllowedExecCommands,
+        bool? AllowLocalExec);
 
     private sealed record RemoteBrokerRpcRequest(
         string? Id,
@@ -1353,7 +1358,8 @@ public static class HaspWebHost
         string[]? AllowedPaths,
         string? EnvVarName,
         bool? RequireApproval,
-        bool? AllowApprovalRawRead);
+        bool? AllowApprovalRawRead,
+        bool? AllowLocalExec);
 
     private sealed record ApprovalDecisionBody(bool Approve);
 

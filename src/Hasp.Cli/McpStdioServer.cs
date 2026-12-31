@@ -16,7 +16,7 @@ public sealed class McpStdioServer
 {
     public const string ProtocolVersion = "2024-11-05";
     public const string ServerName = "hasp";
-    public const string ServerVersion = "0.2.0";
+    public const string ServerVersion = "0.3.0";
 
     private static readonly JsonSerializerOptions RpcJson = new()
     {
@@ -217,6 +217,7 @@ public sealed class McpStdioServer
                 "hasp_list" => await InvokeBrokerAsync("list", DeserializeOrDefault<BrokerListRequest>(arguments), ct).ConfigureAwait(false),
                 "hasp_http" => await InvokeBrokerAsync("http", DeserializeRequired<BrokerHttpRequest>(arguments, "hasp_http"), ct).ConfigureAwait(false),
                 "hasp_exec" => await InvokeBrokerAsync("exec", DeserializeRequired<BrokerExecRequest>(arguments, "hasp_exec"), ct).ConfigureAwait(false),
+                "hasp_local_exec" => await HandleLocalExecToolAsync(DeserializeRequired<BrokerLocalExecRequest>(arguments, "hasp_local_exec"), ct).ConfigureAwait(false),
                 "hasp_get" => await InvokeBrokerAsync("get", DeserializeRequired<BrokerGetRequest>(arguments, "hasp_get"), ct).ConfigureAwait(false),
                 "hasp_request_secret" => await InvokeBrokerAsync("request_secret", DeserializeRequired<BrokerRequestSecretRequest>(arguments, "hasp_request_secret"), ct).ConfigureAwait(false),
                 "hasp_audit_summary" => await InvokeBrokerAsync("audit_summary", DeserializeOrDefault<BrokerAuditSummaryRequest>(arguments), ct).ConfigureAwait(false),
@@ -320,6 +321,12 @@ public sealed class McpStdioServer
                 return WrapBrokerResult(r);
             }
 
+            case "local_exec_lease":
+            {
+                var r = await _localBroker.LocalExecLeaseAsync(_agentToken, (BrokerLocalExecLeaseRequest)requestParams!, ct).ConfigureAwait(false);
+                return WrapBrokerResult(r);
+            }
+
             case "get":
             {
                 var r = await _localBroker.GetAsync(_agentToken, (BrokerGetRequest)requestParams!, ct).ConfigureAwait(false);
@@ -341,6 +348,42 @@ public sealed class McpStdioServer
             default:
                 throw new InvalidOperationException($"Unsupported broker method '{method}'.");
         }
+    }
+
+    private async Task<(bool Ok, object Payload)> HandleLocalExecToolAsync(BrokerLocalExecRequest request, CancellationToken ct)
+    {
+        LocalBlindRunner.ValidateRequest(request);
+
+        var leaseReq = new BrokerLocalExecLeaseRequest(
+            Command: request.Command,
+            Secrets: request.Secrets,
+            FileSecrets: request.FileSecrets,
+            Reason: request.Reason);
+
+        var (ok, leasePayload) = await InvokeBrokerAsync("local_exec_lease", leaseReq, ct).ConfigureAwait(false);
+        if (!ok)
+        {
+            return (false, leasePayload);
+        }
+
+        BrokerLocalExecLeaseResponse? lease = leasePayload switch
+        {
+            BrokerLocalExecLeaseResponse direct => direct,
+            JsonElement elem => elem.Deserialize<BrokerLocalExecLeaseResponse>(HaspJson.Compact),
+            _ => null
+        };
+
+        if (lease is null)
+        {
+            return (false, new
+            {
+                ok = false,
+                error = new IpcError("invalid_lease", "Broker returned an empty or malformed local_exec lease.")
+            });
+        }
+
+        var execResult = await LocalBlindRunner.ExecuteAsync(request, lease, ct).ConfigureAwait(false);
+        return (true, execResult);
     }
 
     private static (bool Ok, object Payload) WrapBrokerResult<T>(BrokerResult<T> result)
@@ -436,7 +479,7 @@ public sealed class McpStdioServer
         new
         {
             name = "hasp_exec",
-            description = "Run a subprocess without a shell, injecting allowed secrets strictly as environment variables and redacting stdout/stderr. Requires allowExec on the agent profile.",
+            description = "Run a subprocess on the haspd host without a shell, injecting allowed secrets as environment variables and redacting stdout/stderr. Requires allowExec on the agent profile.",
             inputSchema = new
             {
                 type = "object",
@@ -447,6 +490,27 @@ public sealed class McpStdioServer
                     secrets = new { type = "array", items = new { type = "string" }, description = "Secret handles to inject as environment variables." },
                     timeoutSeconds = new { type = "integer", minimum = 1, maximum = 120, description = "Optional timeout in seconds (max 120)." },
                     workingDirectory = new { type = "string", description = "Optional working directory." }
+                },
+                required = new[] { "command" },
+                additionalProperties = false
+            }
+        },
+        new
+        {
+            name = "hasp_local_exec",
+            description = "Run a local subprocess on THIS host (e.g. sqlcmd, ssh, psql) using secrets leased over HTTPS from haspd without ever exposing secret values to the LLM. Supports env injection ('secrets') and ephemeral 0600 RAM files ('fileSecrets' + '{{file:NAME}}' in args). Redacts stdout/stderr before returning.",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    command = new { type = "string", description = "Executable name or absolute path on the local host (shells and env dumpers are blocked unless explicitly allowlisted)." },
+                    args = new { type = "array", items = new { type = "string" }, description = "Argument list. May reference '{{file:NAME}}' for fileSecrets; raw '{{secret:...}}' placeholders are forbidden." },
+                    secrets = new { type = "array", items = new { type = "string" }, description = "Secret handles to inject strictly as environment variables into the local subprocess." },
+                    fileSecrets = new { type = "array", items = new { type = "string" }, description = "Secret handles to materialize as ephemeral 0600 RAM files (e.g. SSH private keys) and shred immediately after exit." },
+                    timeoutSeconds = new { type = "integer", minimum = 1, maximum = 120, description = "Optional timeout in seconds (max 120)." },
+                    workingDirectory = new { type = "string", description = "Optional working directory on the local host." },
+                    reason = new { type = "string", description = "Optional short reason shown to the human if any requested secret requires approval." }
                 },
                 required = new[] { "command" },
                 additionalProperties = false

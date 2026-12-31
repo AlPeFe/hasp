@@ -7,7 +7,7 @@ return await HaspCliApp.RunAsync(args);
 
 public static class HaspCliApp
 {
-    public const string Version = "0.2.0";
+    public const string Version = "0.3.0";
 
     public static async Task<int> RunAsync(string[] args)
     {
@@ -58,6 +58,7 @@ public static class HaspCliApp
                 "audit" => HandleAudit(subArgs, globalDir),
                 "export" => HandleExport(subArgs, globalDir),
                 "import" => HandleImport(subArgs, globalDir),
+                "run" => await HandleRunAsync(subArgs, globalDir).ConfigureAwait(false),
                 "mcp" => await HandleMcpAsync(subArgs, globalDir).ConfigureAwait(false),
                 _ => FailUsage($"Unknown command '{rest[0]}'. Run 'hasp --help' for usage.")
             };
@@ -150,6 +151,7 @@ public static class HaspCliApp
                   --paths <p1,p2>              Optional allowed URL path globs (e.g. /repos/org/**)
                   --require-approval           Require human approval on each blind use (ask mode)
                   --allow-approval-raw-read    Allow one-time human-approved raw read via hasp_get (break-glass)
+                  --allow-local-exec           Allow blind local subprocess injection via 'hasp run' / hasp_local_exec
                   --desc <text>                Human description
                   --env <VAR_NAME>             Environment variable name used for hasp_exec / .env export
                   --tags <t1,t2>               Comma-separated tags
@@ -171,6 +173,7 @@ public static class HaspCliApp
         var allowRawRead = false;
         var requireApproval = false;
         var allowApprovalRawRead = false;
+        var allowLocalExec = false;
         var backend = SecretBackend.Local;
         string? bwRef = null;
 
@@ -219,6 +222,9 @@ public static class HaspCliApp
                     break;
                 case "--allow-approval-raw-read":
                     allowApprovalRawRead = true;
+                    break;
+                case "--allow-local-exec":
+                    allowLocalExec = true;
                     break;
                 case "--desc":
                 case "--description":
@@ -292,11 +298,12 @@ public static class HaspCliApp
             allowedMethods: methods,
             allowedPaths: paths,
             requireApproval: requireApproval,
-            allowApprovalRawRead: allowApprovalRawRead);
+            allowApprovalRawRead: allowApprovalRawRead,
+            allowLocalExec: allowLocalExec);
 
-        audit.Append("cli-admin", "secret.set", AuditDecision.Allow, secretName: meta.Name, note: $"backend={meta.Backend} scopes={string.Join(",", meta.Scopes)}");
+        audit.Append("cli-admin", "secret.set", AuditDecision.Allow, secretName: meta.Name, note: $"backend={meta.Backend} scopes={string.Join(",", meta.Scopes)} localExec={meta.AllowLocalExec}");
 
-        Console.WriteLine($"Stored secret '{meta.Name}' (backend: {meta.Backend}; scopes: {string.Join(", ", meta.Scopes)}; hosts: {(meta.AllowedHosts.Length == 0 ? "none" : string.Join(", ", meta.AllowedHosts))}; approval: {(meta.RequireApproval ? "ask" : "auto")}; raw-approval: {(meta.AllowApprovalRawRead ? "yes" : "no")}; rotations: {meta.RotationCount})");
+        Console.WriteLine($"Stored secret '{meta.Name}' (backend: {meta.Backend}; scopes: {string.Join(", ", meta.Scopes)}; hosts: {(meta.AllowedHosts.Length == 0 ? "none" : string.Join(", ", meta.AllowedHosts))}; local-exec: {(meta.AllowLocalExec ? "yes" : "no")}; approval: {(meta.RequireApproval ? "ask" : "auto")}; raw-approval: {(meta.AllowApprovalRawRead ? "yes" : "no")}; rotations: {meta.RotationCount})");
         return 0;
     }
 
@@ -488,6 +495,7 @@ public static class HaspCliApp
         var scopes = new List<string>();
         var allowHttp = true;
         var allowExec = false;
+        var allowLocalExec = false;
         var allowRawRead = false;
         var allowedCommands = new List<string>();
         var rpm = 60;
@@ -507,6 +515,9 @@ public static class HaspCliApp
                     break;
                 case "--allow-exec":
                     allowExec = true;
+                    break;
+                case "--allow-local-exec":
+                    allowLocalExec = true;
                     break;
                 case "--allow-commands":
                 case "--allowed-commands":
@@ -553,7 +564,7 @@ public static class HaspCliApp
         var policy = PolicyEngine.LoadOrCreate(vaultDir);
         var audit = AgenticAuditLog.OpenInDirectory(vaultDir);
 
-        var (profile, rawToken) = policy.CreateProfile(name, scopes, allowHttp, allowExec, allowRawRead, rpm, allowedCommands);
+        var (profile, rawToken) = policy.CreateProfile(name, scopes, allowHttp, allowExec, allowRawRead, rpm, allowedCommands, allowLocalExec);
         audit.Append("cli-admin", "profile.add", AuditDecision.Allow, note: $"profile={profile.Name} scopes={string.Join(",", profile.Scopes)}");
 
         if (json)
@@ -564,7 +575,7 @@ public static class HaspCliApp
 
         Console.WriteLine($"Created agent profile '{profile.Name}'");
         Console.WriteLine($"  Scopes: {string.Join(", ", profile.Scopes)}");
-        Console.WriteLine($"  Perms:  http={(profile.AllowHttp ? "yes" : "no")} exec={(profile.AllowExec ? "yes" : "no")} raw-read={(profile.AllowRawRead ? "yes" : "no")} rpm={profile.MaxRequestsPerMinute}");
+        Console.WriteLine($"  Perms:  http={(profile.AllowHttp ? "yes" : "no")} exec={(profile.AllowExec ? "yes" : "no")} local-exec={(profile.AllowLocalExec ? "yes" : "no")} raw-read={(profile.AllowRawRead ? "yes" : "no")} rpm={profile.MaxRequestsPerMinute}");
         Console.WriteLine($"  Token:  {rawToken}");
         Console.Error.WriteLine("Save this token now (e.g. as HASP_TOKEN) — it cannot be retrieved again.");
         return 0;
@@ -610,11 +621,11 @@ public static class HaspCliApp
             return 0;
         }
 
-        Console.WriteLine($"{"NAME",-16} {"PREFIX",-14} {"SCOPES",-20} {"HTTP",-5} {"EXEC",-5} {"RAW",-5} {"RPM",-5} STATUS");
+        Console.WriteLine($"{"NAME",-16} {"PREFIX",-14} {"SCOPES",-20} {"HTTP",-5} {"EXEC",-5} {"LOCAL",-6} {"RAW",-5} {"RPM",-5} STATUS");
         foreach (var p in profiles)
         {
             Console.WriteLine(
-                $"{p.Name,-16} {p.TokenPrefix,-14} {string.Join(",", p.Scopes),-20} {(p.AllowHttp ? "yes" : "no"),-5} {(p.AllowExec ? "yes" : "no"),-5} {(p.AllowRawRead ? "yes" : "no"),-5} {p.MaxRequestsPerMinute,-5} {(p.Revoked ? "revoked" : "active")}");
+                $"{p.Name,-16} {p.TokenPrefix,-14} {string.Join(",", p.Scopes),-20} {(p.AllowHttp ? "yes" : "no"),-5} {(p.AllowExec ? "yes" : "no"),-5} {(p.AllowLocalExec ? "yes" : "no"),-6} {(p.AllowRawRead ? "yes" : "no"),-5} {p.MaxRequestsPerMinute,-5} {(p.Revoked ? "revoked" : "active")}");
         }
 
         return 0;
@@ -1435,6 +1446,255 @@ public static class HaspCliApp
         return 0;
     }
 
+    private static async Task<int> HandleRunAsync(string[] args, string? globalDir)
+    {
+        if (args.Length == 0 || args[0] is "-h" or "--help")
+        {
+            Console.WriteLine("""
+                Usage: hasp run [options] -- <command> [args...]
+
+                Runs a local command on THIS machine using secrets leased blindly from haspd
+                (over HTTPS, local Unix socket, or local vault dir). Secret values are injected
+                strictly into the child process environment or ephemeral 0600 RAM files and are
+                redacted from stdout/stderr before printing.
+
+                Options:
+                  --secret <s1,s2>       Secret handle(s) to inject as environment variables (repeatable)
+                  --file-secret <s1,s2>  Secret handle(s) to materialize as ephemeral 0600 RAM files
+                                         (use {{file:NAME}} in command args or $<VAR>_FILE in env)
+                  --url <https://...>    Remote Hasp URL (defaults to HASP_URL env var)
+                  --socket <path>        Local haspd Unix socket (defaults to HASP_SOCKET)
+                  --dir <path>           Direct local vault directory
+                  --reason <text>        Optional reason shown on human approval prompts
+                  --timeout <seconds>    Timeout in seconds (1..120, default 30)
+                  --cwd <dir>            Working directory for the command
+                  --json                 Output structured BrokerExecResponse JSON
+
+                Examples:
+                  hasp run --secret sql_user,sql_pwd -- sqlcmd -S sql.office -Q "SELECT 1"
+                  hasp run --file-secret homelab_ssh_key -- ssh -i {{file:homelab_ssh_key}} user@host docker ps
+                """);
+            return 0;
+        }
+
+        string? remoteUrl = null;
+        string? socketPath = null;
+        string? explicitDir = globalDir;
+        string? reason = null;
+        string? cwd = null;
+        int? timeoutSeconds = null;
+        var json = false;
+        var envSecrets = new List<string>();
+        var fileSecrets = new List<string>();
+        string? command = null;
+        var cmdArgs = new List<string>();
+
+        var parsingOptions = true;
+        for (var i = 0; i < args.Length; i++)
+        {
+            var arg = args[i];
+            if (parsingOptions)
+            {
+                if (arg == "--")
+                {
+                    parsingOptions = false;
+                    continue;
+                }
+
+                switch (arg)
+                {
+                    case "--secret":
+                    case "--secrets":
+                    case "-s":
+                        envSecrets.AddRange(SplitCsv(RequireValue(args, ref i, arg)));
+                        continue;
+                    case "--file-secret":
+                    case "--file-secrets":
+                    case "-f":
+                        fileSecrets.AddRange(SplitCsv(RequireValue(args, ref i, arg)));
+                        continue;
+                    case "--url":
+                        remoteUrl = RequireValue(args, ref i, "--url");
+                        continue;
+                    case "--socket":
+                        socketPath = RequireValue(args, ref i, "--socket");
+                        continue;
+                    case "--dir":
+                        explicitDir = RequireValue(args, ref i, "--dir");
+                        continue;
+                    case "--reason":
+                        reason = RequireValue(args, ref i, "--reason");
+                        continue;
+                    case "--cwd":
+                        cwd = RequireValue(args, ref i, "--cwd");
+                        continue;
+                    case "--timeout":
+                        if (!int.TryParse(RequireValue(args, ref i, "--timeout"), out var t) || t < 1 || t > IpcProtocol.MaxExecTimeoutSeconds)
+                        {
+                            return FailUsage($"--timeout must be an integer between 1 and {IpcProtocol.MaxExecTimeoutSeconds}.");
+                        }
+
+                        timeoutSeconds = t;
+                        continue;
+                    case "--json":
+                        json = true;
+                        continue;
+                    default:
+                        if (arg.StartsWith('-'))
+                        {
+                            return FailUsage($"Unknown option '{arg}' for 'hasp run'. Separate command flags with '--'.");
+                        }
+
+                        parsingOptions = false;
+                        command = arg;
+                        continue;
+                }
+            }
+
+            if (command is null)
+            {
+                command = arg;
+            }
+            else
+            {
+                cmdArgs.Add(arg);
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(command))
+        {
+            return FailUsage("A command is required after '--': hasp run --secret <name> -- <command> [args...]");
+        }
+
+        var token = Environment.GetEnvironmentVariable("HASP_TOKEN");
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            token = Environment.GetEnvironmentVariable("VAULT_TOKEN");
+        }
+
+        var execReq = new BrokerLocalExecRequest(
+            Command: command,
+            Args: cmdArgs.ToArray(),
+            Secrets: envSecrets.ToArray(),
+            FileSecrets: fileSecrets.ToArray(),
+            TimeoutSeconds: timeoutSeconds,
+            WorkingDirectory: cwd,
+            Reason: reason);
+
+        LocalBlindRunner.ValidateRequest(execReq);
+
+        var leaseReq = new BrokerLocalExecLeaseRequest(
+            Command: execReq.Command,
+            Secrets: execReq.Secrets,
+            FileSecrets: execReq.FileSecrets,
+            Reason: execReq.Reason);
+
+        using var cts = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) =>
+        {
+            e.Cancel = true;
+            cts.Cancel();
+        };
+
+        BrokerLocalExecLeaseResponse? lease;
+        IpcError? leaseError = null;
+
+        remoteUrl ??= Environment.GetEnvironmentVariable("HASP_URL");
+        if (!string.IsNullOrWhiteSpace(remoteUrl) && string.IsNullOrWhiteSpace(socketPath) && string.IsNullOrWhiteSpace(explicitDir))
+        {
+            var cfId = Environment.GetEnvironmentVariable("HASP_CF_ACCESS_CLIENT_ID")
+                ?? Environment.GetEnvironmentVariable("CF_ACCESS_CLIENT_ID");
+            var cfSecret = Environment.GetEnvironmentVariable("HASP_CF_ACCESS_CLIENT_SECRET")
+                ?? Environment.GetEnvironmentVariable("CF_ACCESS_CLIENT_SECRET");
+            using var remoteClient = new RemoteBrokerClient(remoteUrl, cfId, cfSecret);
+            var resp = await remoteClient.SendAsync("local_exec_lease", leaseReq, token, cancellationToken: cts.Token).ConfigureAwait(false);
+            if (!resp.Ok)
+            {
+                lease = null;
+                leaseError = resp.Error ?? new IpcError("remote_error", "Remote broker denied local_exec_lease.");
+            }
+            else
+            {
+                lease = resp.Result.HasValue
+                    ? resp.Result.Value.Deserialize<BrokerLocalExecLeaseResponse>(HaspJson.Compact)
+                    : null;
+            }
+        }
+        else if (!string.IsNullOrWhiteSpace(explicitDir) && string.IsNullOrWhiteSpace(socketPath))
+        {
+            var vaultDir = TerminalPrompt.ResolveVaultDir(explicitDir);
+            using var vault = TerminalPrompt.OpenVault(vaultDir);
+            var policy = PolicyEngine.LoadOrCreate(vaultDir);
+            var audit = AgenticAuditLog.OpenAnchored(vaultDir, vault);
+            var broker = new BrokerService(vault, policy, audit);
+            var res = await broker.LocalExecLeaseAsync(token, leaseReq, cts.Token).ConfigureAwait(false);
+            lease = res.Ok ? res.Value : null;
+            leaseError = res.Ok ? null : new IpcError(res.ErrorCode ?? "denied", res.ErrorMessage ?? "Lease denied.", res.Decision);
+        }
+        else
+        {
+            socketPath ??= Environment.GetEnvironmentVariable("HASP_SOCKET");
+            const string defaultSocket = "/run/hasp/hasp.sock";
+            if (string.IsNullOrWhiteSpace(socketPath) && Path.Exists(defaultSocket))
+            {
+                socketPath = defaultSocket;
+            }
+
+            if (!string.IsNullOrWhiteSpace(socketPath))
+            {
+                var client = new UnixSocketClient(socketPath);
+                var resp = await client.SendAsync("local_exec_lease", leaseReq, token, cancellationToken: cts.Token).ConfigureAwait(false);
+                if (!resp.Ok)
+                {
+                    lease = null;
+                    leaseError = resp.Error ?? new IpcError("broker_error", "Daemon denied local_exec_lease.");
+                }
+                else
+                {
+                    lease = resp.Result.HasValue
+                        ? resp.Result.Value.Deserialize<BrokerLocalExecLeaseResponse>(HaspJson.Compact)
+                        : null;
+                }
+            }
+            else
+            {
+                var fallbackDir = TerminalPrompt.ResolveVaultDir(null);
+                using var vault = TerminalPrompt.OpenVault(fallbackDir);
+                var policy = PolicyEngine.LoadOrCreate(fallbackDir);
+                var audit = AgenticAuditLog.OpenAnchored(fallbackDir, vault);
+                var broker = new BrokerService(vault, policy, audit);
+                var res = await broker.LocalExecLeaseAsync(token, leaseReq, cts.Token).ConfigureAwait(false);
+                lease = res.Ok ? res.Value : null;
+                leaseError = res.Ok ? null : new IpcError(res.ErrorCode ?? "denied", res.ErrorMessage ?? "Lease denied.", res.Decision);
+            }
+        }
+
+        if (lease is null)
+        {
+            Console.Error.WriteLine($"Error ({leaseError?.Code ?? "denied"}): {leaseError?.Message ?? "Failed to obtain local execution lease."}");
+            return 1;
+        }
+
+        var result = await LocalBlindRunner.ExecuteAsync(execReq, lease, cts.Token).ConfigureAwait(false);
+        if (json)
+        {
+            Console.WriteLine(JsonSerializer.Serialize(result, HaspJson.Indented));
+            return result.ExitCode;
+        }
+
+        if (!string.IsNullOrEmpty(result.Stdout))
+        {
+            Console.Out.Write(result.Stdout);
+        }
+
+        if (!string.IsNullOrEmpty(result.Stderr))
+        {
+            Console.Error.Write(result.Stderr);
+        }
+
+        return result.ExitCode;
+    }
+
     private static async Task<int> HandleMcpAsync(string[] args, string? globalDir)
     {
         string? socketPath = null;
@@ -1456,7 +1716,7 @@ public static class HaspCliApp
                           HASP_URL=https://hasp.example.com
                           HASP_CF_ACCESS_CLIENT_ID=...     (optional Cloudflare Access Service Token)
                           HASP_CF_ACCESS_CLIENT_SECRET=... (optional Cloudflare Access Service Token)
-                        Exposes: hasp_list, hasp_http, hasp_exec, hasp_get, hasp_request_secret, hasp_audit_summary.
+                        Exposes: hasp_list, hasp_http, hasp_exec, hasp_local_exec, hasp_get, hasp_request_secret, hasp_audit_summary.
                         """);
                     return 0;
                 case "--url":
@@ -1601,6 +1861,7 @@ public static class HaspCliApp
               audit      Inspect, verify, summarize, or export the hash-chained audit log
               export     Export encrypted .hasp.enc backup, metadata JSON, or opt-in .env
               import     Import an encrypted .hasp.enc backup bundle
+              run        Run a local command with blind secret env + ephemeral 0600 RAM file injection
               mcp        Run MCP JSON-RPC 2.0 stdio server (local Unix socket or remote HTTPS)
 
             Run 'hasp <command> --help' for detailed command options.

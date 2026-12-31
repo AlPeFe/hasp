@@ -175,6 +175,31 @@ public sealed record BrokerExecResponse(
     bool TimedOut = false,
     bool Truncated = false);
 
+public sealed record BrokerLocalExecLeaseRequest(
+    string Command,
+    string[]? Secrets = null,
+    string[]? FileSecrets = null,
+    string? Reason = null);
+
+public sealed record LeasedSecretItem(
+    string Name,
+    string EnvVarName,
+    string Value);
+
+public sealed record BrokerLocalExecLeaseResponse(
+    LeasedSecretItem[] EnvSecrets,
+    LeasedSecretItem[] FileSecrets,
+    string[]? AllowedExecCommands = null);
+
+public sealed record BrokerLocalExecRequest(
+    string Command,
+    string[]? Args = null,
+    string[]? Secrets = null,
+    string[]? FileSecrets = null,
+    int? TimeoutSeconds = null,
+    string? WorkingDirectory = null,
+    string? Reason = null);
+
 public sealed record BrokerGetRequest(string Name, string? Reason = null);
 
 public sealed record BrokerGetResponse(string Name, string Value);
@@ -219,7 +244,8 @@ public sealed record AdminSetSecretRequest(
     string[]? AllowedMethods = null,
     string[]? AllowedPaths = null,
     bool RequireApproval = false,
-    bool AllowApprovalRawRead = false);
+    bool AllowApprovalRawRead = false,
+    bool AllowLocalExec = false);
 
 public sealed record AdminRotateSecretRequest(string Name, string Value);
 
@@ -232,7 +258,8 @@ public sealed record AdminAddProfileRequest(
     bool AllowExec = false,
     bool AllowRawRead = false,
     int MaxRequestsPerMinute = 60,
-    string[]? AllowedExecCommands = null);
+    string[]? AllowedExecCommands = null,
+    bool AllowLocalExec = false);
 
 public sealed record AdminProfileNameRequest(string Name);
 

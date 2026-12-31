@@ -285,6 +285,18 @@ public sealed class UnixSocketServer : IAsyncDisposable
                     return ToIpcResponse(req.Id, res);
                 }
 
+                case "local_exec_lease":
+                {
+                    var p = DeserializeParams<BrokerLocalExecLeaseRequest>(req.Params);
+                    if (p is null)
+                    {
+                        return new IpcResponse(req.Id, false, Error: new IpcError("invalid_request", "Missing local_exec_lease params."));
+                    }
+
+                    var res = await _broker.LocalExecLeaseAsync(req.Token, p, ct).ConfigureAwait(false);
+                    return ToIpcResponse(req.Id, res);
+                }
+
                 case "get":
                 {
                     var p = DeserializeParams<BrokerGetRequest>(req.Params);
@@ -368,7 +380,8 @@ public sealed class UnixSocketServer : IAsyncDisposable
                     p.AllowedMethods,
                     p.AllowedPaths,
                     p.RequireApproval,
-                    p.AllowApprovalRawRead);
+                    p.AllowApprovalRawRead,
+                    p.AllowLocalExec);
                 _audit.Append("admin-ipc", "admin.secret.set", AuditDecision.Allow, secretName: meta.Name);
                 return new IpcResponse(req.Id, true, meta);
             }
@@ -402,7 +415,7 @@ public sealed class UnixSocketServer : IAsyncDisposable
             {
                 var p = DeserializeParams<AdminAddProfileRequest>(req.Params)
                     ?? throw new ArgumentException("Missing profile parameters.");
-                var (profile, rawToken) = _policy.CreateProfile(p.Name, p.Scopes, p.AllowHttp, p.AllowExec, p.AllowRawRead, p.MaxRequestsPerMinute, p.AllowedExecCommands);
+                var (profile, rawToken) = _policy.CreateProfile(p.Name, p.Scopes, p.AllowHttp, p.AllowExec, p.AllowRawRead, p.MaxRequestsPerMinute, p.AllowedExecCommands, p.AllowLocalExec);
                 _audit.Append("admin-ipc", "admin.profile.add", AuditDecision.Allow, note: $"profile={profile.Name}");
                 return new IpcResponse(req.Id, true, new AdminProfileTokenResponse(profile, rawToken));
             }

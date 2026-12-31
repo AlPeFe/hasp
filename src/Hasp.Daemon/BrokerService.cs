@@ -134,6 +134,19 @@ public sealed partial class BrokerService : IBrokerRpcDispatcher
                     return ToRpcResponse(requestId, await ExecAsync(agentToken, p, cancellationToken).ConfigureAwait(false));
                 }
 
+                case "local_exec_lease":
+                {
+                    var p = parameters.HasValue && parameters.Value.ValueKind == JsonValueKind.Object
+                        ? parameters.Value.Deserialize<BrokerLocalExecLeaseRequest>(HaspJson.Compact)
+                        : null;
+                    if (p is null)
+                    {
+                        return new BrokerRpcResponse(requestId, false, Error: new BrokerRpcError("invalid_request", "Missing local_exec_lease params."));
+                    }
+
+                    return ToRpcResponse(requestId, await LocalExecLeaseAsync(agentToken, p, cancellationToken).ConfigureAwait(false));
+                }
+
                 case "get":
                 {
                     var p = parameters.HasValue && parameters.Value.ValueKind == JsonValueKind.Object
@@ -917,6 +930,177 @@ public sealed partial class BrokerService : IBrokerRpcDispatcher
                 note: safeMsg.RedactedText);
             return BrokerResult<BrokerExecResponse>.Fail("exec_error", safeMsg.RedactedText, AuditDecision.Error);
         }
+    }
+
+    /// <summary>
+    /// Issues a short-lived secret lease exclusively to the trusted <c>hasp</c> client binary
+    /// (<c>hasp run</c> / <c>hasp_local_exec</c>) so it can blindly inject env vars and ephemeral
+    /// 0600 RAM files into a local subprocess on a remote host without ever exposing secret values
+    /// to an LLM. Enforces <c>profile.AllowLocalExec</c>, per-secret <c>secret.AllowLocalExec</c>,
+    /// scope isolation, command allowlist / shell blocking, and optional human approval.
+    /// </summary>
+    public async Task<BrokerResult<BrokerLocalExecLeaseResponse>> LocalExecLeaseAsync(
+        string? token,
+        BrokerLocalExecLeaseRequest request,
+        CancellationToken cancellationToken = default)
+    {
+        var sw = Stopwatch.StartNew();
+        if (!TryAuthenticateAndRateLimit(token, "local_exec", out var profile, out var authError))
+        {
+            return BrokerResult<BrokerLocalExecLeaseResponse>.Fail(authError!.Code, authError.Message, authError.Decision);
+        }
+
+        var actionDecision = _policy.AuthorizeAction(profile!, "local_exec");
+        if (actionDecision != AuditDecision.Allow)
+        {
+            _audit.Append(profile!.Name, "local_exec", actionDecision, durationMs: sw.ElapsedMilliseconds, note: "Profile does not allow local exec.");
+            return BrokerResult<BrokerLocalExecLeaseResponse>.Fail(
+                "policy_denied",
+                "Profile is not permitted to run blind local commands (allowLocalExec=false).",
+                actionDecision);
+        }
+
+        if (request is null || string.IsNullOrWhiteSpace(request.Command) || request.Command.Contains('\0'))
+        {
+            _audit.Append(profile!.Name, "local_exec", AuditDecision.Error, durationMs: sw.ElapsedMilliseconds, note: "Invalid or missing command.");
+            return BrokerResult<BrokerLocalExecLeaseResponse>.Fail("invalid_request", "A valid command executable is required.", AuditDecision.Error);
+        }
+
+        var cmdBase = Path.GetFileName(request.Command.Trim());
+        if (!_policy.IsLocalExecCommandAllowed(profile!, request.Command))
+        {
+            _audit.Append(
+                profile!.Name,
+                "local_exec",
+                AuditDecision.DenyPolicy,
+                targetHost: cmdBase,
+                durationMs: sw.ElapsedMilliseconds,
+                note: $"Command '{cmdBase}' denied for local_exec (blocked shell/env dumper or not in allowedExecCommands).");
+            return BrokerResult<BrokerLocalExecLeaseResponse>.Fail(
+                "policy_denied",
+                $"Command '{cmdBase}' is not permitted for blind local execution under profile '{profile.Name}'.",
+                AuditDecision.DenyPolicy);
+        }
+
+        var envNames = (request.Secrets ?? [])
+            .Where(static s => !string.IsNullOrWhiteSpace(s))
+            .Select(static s => s.Trim())
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+
+        var fileNames = (request.FileSecrets ?? [])
+            .Where(static s => !string.IsNullOrWhiteSpace(s))
+            .Select(static s => s.Trim())
+            .Distinct(StringComparer.Ordinal)
+            .ToArray();
+
+        var allNames = envNames.Concat(fileNames).Distinct(StringComparer.Ordinal).ToArray();
+        var resolvedByName = new Dictionary<string, (SecretEntry Entry, string Value)>(StringComparer.Ordinal);
+
+        foreach (var secretName in allNames)
+        {
+            var entry = _vault.GetSecret(secretName);
+            if (entry is null)
+            {
+                _audit.Append(profile!.Name, "local_exec", AuditDecision.DenyScope, secretName: secretName, targetHost: cmdBase, durationMs: sw.ElapsedMilliseconds, note: "Secret not found or outside profile scopes.");
+                return BrokerResult<BrokerLocalExecLeaseResponse>.Fail("scope_denied", $"Secret '{secretName}' is not accessible to profile '{profile.Name}'.", AuditDecision.DenyScope);
+            }
+
+            var secretDecision = _policy.AuthorizeSecretAccess(profile!, entry.ToMetadata(), "local_exec");
+            if (secretDecision != AuditDecision.Allow)
+            {
+                _audit.Append(profile!.Name, "local_exec", secretDecision, secretName: secretName, targetHost: cmdBase, durationMs: sw.ElapsedMilliseconds, note: "Secret denied for local_exec (allowLocalExec=false or out of scope).");
+                return BrokerResult<BrokerLocalExecLeaseResponse>.Fail(
+                    secretDecision == AuditDecision.DenyScope ? "scope_denied" : "policy_denied",
+                    secretDecision == AuditDecision.DenyScope
+                        ? $"Secret '{secretName}' is outside scopes for profile '{profile.Name}'."
+                        : $"Secret '{secretName}' does not allow blind local execution (allowLocalExec=false).",
+                    secretDecision);
+            }
+
+            if (entry.RequireApproval)
+            {
+                if (_approvals is null)
+                {
+                    _audit.Append(profile!.Name, "local_exec", AuditDecision.DenyApproval, secretName: secretName, targetHost: cmdBase, durationMs: sw.ElapsedMilliseconds, note: "Secret requires human approval for local_exec.");
+                    return BrokerResult<BrokerLocalExecLeaseResponse>.Fail("approval_unavailable", $"Secret '{secretName}' requires human approval.", AuditDecision.DenyApproval);
+                }
+
+                var approvalTimeout = TimeSpan.FromSeconds(_policy.GetApprovalTimeoutSeconds());
+                var reason = string.IsNullOrWhiteSpace(request.Reason)
+                    ? $"local_exec {cmdBase}"
+                    : $"{cmdBase}: {request.Reason.Trim()}";
+                var (approved, aprRecord) = await _approvals.RequestApprovalAsync(
+                    agentProfile: profile!.Name,
+                    action: "local_exec",
+                    secretName: secretName,
+                    targetHost: cmdBase,
+                    httpMethod: null,
+                    targetPath: null,
+                    reason: reason,
+                    isRawRead: false,
+                    timeout: approvalTimeout,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+
+                if (!approved)
+                {
+                    _audit.Append(profile.Name, "local_exec", AuditDecision.DenyApproval, secretName: secretName, targetHost: cmdBase, durationMs: sw.ElapsedMilliseconds, note: $"Human approval {aprRecord.Status} (id={aprRecord.Id}).");
+                    return BrokerResult<BrokerLocalExecLeaseResponse>.Fail("approval_denied", $"Human approval {aprRecord.Status.ToString().ToLowerInvariant()} for secret '{secretName}'.", AuditDecision.DenyApproval);
+                }
+            }
+
+            string resolvedValue;
+            try
+            {
+                resolvedValue = await _secretResolver.ResolveAsync(entry, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _audit.Append(profile!.Name, "local_exec", AuditDecision.Error, secretName: secretName, targetHost: cmdBase, durationMs: sw.ElapsedMilliseconds, note: $"Backend resolution failed ({entry.Backend}): {ex.Message}");
+                return BrokerResult<BrokerLocalExecLeaseResponse>.Fail("backend_error", $"Failed to resolve secret '{secretName}' from {entry.Backend}: {ex.Message}", AuditDecision.Error);
+            }
+
+            resolvedByName[secretName] = (entry, resolvedValue);
+        }
+
+        var envItems = new List<LeasedSecretItem>(envNames.Length);
+        foreach (var name in envNames)
+        {
+            var (entry, val) = resolvedByName[name];
+            var envVar = !string.IsNullOrWhiteSpace(entry.EnvVarName)
+                ? entry.EnvVarName
+                : VaultExporter.ToEnvVarName(entry.Name);
+            envItems.Add(new LeasedSecretItem(entry.Name, envVar, val));
+        }
+
+        var fileItems = new List<LeasedSecretItem>(fileNames.Length);
+        foreach (var name in fileNames)
+        {
+            var (entry, val) = resolvedByName[name];
+            var baseEnvVar = !string.IsNullOrWhiteSpace(entry.EnvVarName)
+                ? entry.EnvVarName
+                : VaultExporter.ToEnvVarName(entry.Name);
+            var fileEnvVar = baseEnvVar.EndsWith("_FILE", StringComparison.Ordinal)
+                ? baseEnvVar
+                : baseEnvVar + "_FILE";
+            fileItems.Add(new LeasedSecretItem(entry.Name, fileEnvVar, val));
+        }
+
+        var secretNamesLabel = allNames.Length == 0 ? null : string.Join(",", allNames);
+        sw.Stop();
+        _audit.Append(
+            agentProfile: profile!.Name,
+            action: "local_exec",
+            decision: AuditDecision.Allow,
+            secretName: secretNamesLabel,
+            targetHost: cmdBase,
+            durationMs: sw.ElapsedMilliseconds,
+            note: $"cmd={cmdBase} env={envItems.Count} files={fileItems.Count}");
+
+        return BrokerResult<BrokerLocalExecLeaseResponse>.Success(new BrokerLocalExecLeaseResponse(
+            EnvSecrets: [.. envItems],
+            FileSecrets: [.. fileItems],
+            AllowedExecCommands: profile.AllowedExecCommands));
     }
 
     public BrokerResult<BrokerGetResponse> Get(string? token, BrokerGetRequest request) =>

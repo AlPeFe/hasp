@@ -101,7 +101,8 @@ public sealed class PolicyEngine
         bool allowExec = false,
         bool allowRawRead = false,
         int maxRequestsPerMinute = 60,
-        IEnumerable<string>? allowedExecCommands = null)
+        IEnumerable<string>? allowedExecCommands = null,
+        bool allowLocalExec = false)
     {
         var validName = NameValidation.ValidateProfileName(name);
         var normScopes = NameValidation.NormalizeScopes(scopes, defaultToShared: false);
@@ -136,7 +137,8 @@ public sealed class PolicyEngine
                 TokenPrefix: tokenPrefix,
                 CreatedAt: DateTimeOffset.UtcNow,
                 Revoked: false,
-                AllowedExecCommands: normExecCommands);
+                AllowedExecCommands: normExecCommands,
+                AllowLocalExec: allowLocalExec);
 
             var updatedProfiles = _document.Profiles
                 .Append(profile)
@@ -334,6 +336,13 @@ public sealed class PolicyEngine
         }
     }
 
+    private static readonly HashSet<string> DefaultBlockedLocalExecCommands = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "sh", "bash", "zsh", "dash", "fish", "csh", "tcsh", "ksh",
+        "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe",
+        "env", "printenv", "set"
+    };
+
     public bool IsExecCommandAllowed(AgentProfile profile, string command)
     {
         ArgumentNullException.ThrowIfNull(profile);
@@ -350,6 +359,31 @@ public sealed class PolicyEngine
         var basename = Path.GetFileName(command.Trim());
         return profile.AllowedExecCommands.Any(
             c => string.Equals(c, basename, StringComparison.OrdinalIgnoreCase));
+    }
+
+    public bool IsLocalExecCommandAllowed(AgentProfile profile, string command)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        if (!profile.AllowLocalExec || profile.Revoked || string.IsNullOrWhiteSpace(command))
+        {
+            return false;
+        }
+
+        var basename = Path.GetFileName(command.Trim());
+        if (string.IsNullOrWhiteSpace(basename))
+        {
+            return false;
+        }
+
+        if (profile.AllowedExecCommands is { Length: > 0 })
+        {
+            return profile.AllowedExecCommands.Any(
+                c => string.Equals(c, basename, StringComparison.OrdinalIgnoreCase));
+        }
+
+        // When no explicit allowlist is configured, block interactive shells and env dumpers by default
+        // to prevent trivial secret exfiltration (e.g. `sh -c 'echo $SECRET | rev'` or `printenv`).
+        return !DefaultBlockedLocalExecCommands.Contains(basename);
     }
 
     public bool DeleteProfile(string name)
@@ -508,6 +542,7 @@ public sealed class PolicyEngine
             "list" or "audit_summary" or "request_secret" => AuditDecision.Allow,
             "http" => profile.AllowHttp ? AuditDecision.Allow : AuditDecision.DenyPolicy,
             "exec" => profile.AllowExec ? AuditDecision.Allow : AuditDecision.DenyPolicy,
+            "local_exec" => profile.AllowLocalExec ? AuditDecision.Allow : AuditDecision.DenyPolicy,
             "get" => profile.AllowRawRead ? AuditDecision.Allow : AuditDecision.DenyPolicy,
             _ => AuditDecision.DenyPolicy
         };
@@ -537,6 +572,7 @@ public sealed class PolicyEngine
             "list" => AuditDecision.Allow,
             "http" => profile.AllowHttp ? AuditDecision.Allow : AuditDecision.DenyPolicy,
             "exec" => profile.AllowExec ? AuditDecision.Allow : AuditDecision.DenyPolicy,
+            "local_exec" => profile.AllowLocalExec && secret.AllowLocalExec ? AuditDecision.Allow : AuditDecision.DenyPolicy,
             "get" => profile.AllowRawRead && secret.AllowRawRead ? AuditDecision.Allow : AuditDecision.DenyPolicy,
             _ => AuditDecision.DenyPolicy
         };

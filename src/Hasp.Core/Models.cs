@@ -68,7 +68,8 @@ public sealed record SecretEntry(
     string[]? AllowedMethods = null,
     string[]? AllowedPaths = null,
     bool RequireApproval = false,
-    bool AllowApprovalRawRead = false)
+    bool AllowApprovalRawRead = false,
+    bool AllowLocalExec = false)
 {
     public SecretMetadata ToMetadata() => new(
         Name,
@@ -86,10 +87,11 @@ public sealed record SecretEntry(
         AllowedMethods is null ? [] : [.. AllowedMethods],
         AllowedPaths is null ? [] : [.. AllowedPaths],
         RequireApproval,
-        AllowApprovalRawRead);
+        AllowApprovalRawRead,
+        AllowLocalExec);
 
     public override string ToString() =>
-        $"SecretEntry {{ Name = {Name}, Backend = {Backend}, Value = [REDACTED], Scopes = [{string.Join(", ", Scopes ?? [])}], AllowedHosts = [{string.Join(", ", AllowedHosts ?? [])}], AllowRawRead = {AllowRawRead}, RequireApproval = {RequireApproval}, AllowApprovalRawRead = {AllowApprovalRawRead}, RotationCount = {RotationCount} }}";
+        $"SecretEntry {{ Name = {Name}, Backend = {Backend}, Value = [REDACTED], Scopes = [{string.Join(", ", Scopes ?? [])}], AllowedHosts = [{string.Join(", ", AllowedHosts ?? [])}], AllowRawRead = {AllowRawRead}, AllowLocalExec = {AllowLocalExec}, RequireApproval = {RequireApproval}, AllowApprovalRawRead = {AllowApprovalRawRead}, RotationCount = {RotationCount} }}";
 }
 
 public sealed record SecretMetadata(
@@ -108,7 +110,8 @@ public sealed record SecretMetadata(
     string[]? AllowedMethods = null,
     string[]? AllowedPaths = null,
     bool RequireApproval = false,
-    bool AllowApprovalRawRead = false);
+    bool AllowApprovalRawRead = false,
+    bool AllowLocalExec = false);
 
 public sealed record AgentProfile(
     string Name,
@@ -121,7 +124,8 @@ public sealed record AgentProfile(
     string TokenPrefix,
     DateTimeOffset CreatedAt,
     bool Revoked,
-    string[]? AllowedExecCommands = null);
+    string[]? AllowedExecCommands = null,
+    bool AllowLocalExec = false);
 
 public sealed record PolicyDocument(
     int Version,

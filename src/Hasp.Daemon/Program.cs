@@ -8,7 +8,7 @@ return await DaemonEntrypoint.RunAsync(args);
 
 public static class DaemonEntrypoint
 {
-    public const string Version = "0.2.0";
+    public const string Version = "0.3.0";
 
     public static async Task<int> RunAsync(string[] args)
     {
