@@ -374,4 +374,101 @@ public sealed class LocalExecSecurityTests : IDisposable
             Assert.Equal(System.Net.HttpStatusCode.OK, otherResp.StatusCode);
         }
     }
+
+    [Fact]
+    public async Task WebHost_MasterPasswordLogin_SessionRevocation_AndStrictRateLimit()
+    {
+        var dir = SubDir("master-password");
+        using var vault = VaultStore.InitializeWithKeyFile(dir);
+        var policy = PolicyEngine.LoadOrCreate(dir);
+        var audit = AgenticAuditLog.OpenAnchored(dir, vault);
+        var broker = new BrokerService(vault, policy, audit);
+
+        policy.SetAdminPassword("Correct-Master-Pass-2026!");
+        Assert.True(policy.HasAdminPassword());
+        Assert.True(policy.VerifyAdminPassword("Correct-Master-Pass-2026!"));
+        Assert.False(policy.VerifyAdminPassword("Wrong-Master-Pass-2026!"));
+
+        // Ensure plaintext password is NEVER written to policy.json.
+        var rawPolicyJson = File.ReadAllText(policy.PolicyFilePath);
+        Assert.DoesNotContain("Correct-Master-Pass-2026!", rawPolicyJson, StringComparison.Ordinal);
+        Assert.Contains("PBKDF2-SHA512", rawPolicyJson);
+
+        await using var web = await HaspWebHost.StartAsync(
+            vault,
+            policy,
+            audit,
+            new HaspWebOptions(
+                ListenAddress: "127.0.0.1:0",
+                AdminToken: null,
+                AllowGeneratedAdminToken: false,
+                EnableRemoteBroker: true,
+                BrokerDispatcher: broker));
+
+        using var http = new HttpClient { BaseAddress = new Uri(web.BaseUrl) };
+
+        // 1. /auth/mode reports passwordEnabled=true and tokenAuthEnabled=false.
+        var modeJson = await http.GetStringAsync("/auth/mode");
+        Assert.Contains("\"passwordEnabled\":true", modeJson);
+        Assert.Contains("\"tokenAuthEnabled\":false", modeJson);
+
+        // 2. Wrong password returns 401 and triggers 429 after 5 failed attempts from same IP.
+        for (var i = 0; i < 5; i++)
+        {
+            using var badLogin = new HttpRequestMessage(HttpMethod.Post, "/auth/login");
+            badLogin.Headers.Add("X-Hasp-Request", "1");
+            badLogin.Headers.Add("CF-Connecting-IP", "203.0.113.77");
+            badLogin.Content = new StringContent("""{"password":"wrong-password-123"}""", Encoding.UTF8, "application/json");
+            using var resp = await http.SendAsync(badLogin);
+            Assert.Equal(System.Net.HttpStatusCode.Unauthorized, resp.StatusCode);
+        }
+
+        using (var throttled = new HttpRequestMessage(HttpMethod.Post, "/auth/login"))
+        {
+            throttled.Headers.Add("X-Hasp-Request", "1");
+            throttled.Headers.Add("CF-Connecting-IP", "203.0.113.77");
+            throttled.Content = new StringContent("""{"password":"Correct-Master-Pass-2026!"}""", Encoding.UTF8, "application/json");
+            using var resp = await http.SendAsync(throttled);
+            Assert.Equal(System.Net.HttpStatusCode.TooManyRequests, resp.StatusCode);
+        }
+
+        // 3. Valid master password from clean IP issues ephemeral hsp_sess_ token that accesses /api/health.
+        string sessionToken;
+        using (var goodLogin = new HttpRequestMessage(HttpMethod.Post, "/auth/login"))
+        {
+            goodLogin.Headers.Add("X-Hasp-Request", "1");
+            goodLogin.Headers.Add("CF-Connecting-IP", "198.51.100.12");
+            goodLogin.Content = new StringContent("""{"password":"Correct-Master-Pass-2026!"}""", Encoding.UTF8, "application/json");
+            using var resp = await http.SendAsync(goodLogin);
+            Assert.Equal(System.Net.HttpStatusCode.OK, resp.StatusCode);
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
+            sessionToken = doc.RootElement.GetProperty("token").GetString()!;
+            Assert.StartsWith("hsp_sess_", sessionToken);
+        }
+
+        using (var healthReq = new HttpRequestMessage(HttpMethod.Get, "/api/health"))
+        {
+            healthReq.Headers.Add("Authorization", $"Bearer {sessionToken}");
+            healthReq.Headers.Add("X-Hasp-Request", "1");
+            using var resp = await http.SendAsync(healthReq);
+            Assert.Equal(System.Net.HttpStatusCode.OK, resp.StatusCode);
+        }
+
+        // 4. Logout revokes session token immediately.
+        using (var logoutReq = new HttpRequestMessage(HttpMethod.Post, "/auth/logout"))
+        {
+            logoutReq.Headers.Add("Authorization", $"Bearer {sessionToken}");
+            logoutReq.Headers.Add("X-Hasp-Request", "1");
+            using var resp = await http.SendAsync(logoutReq);
+            Assert.Equal(System.Net.HttpStatusCode.OK, resp.StatusCode);
+        }
+
+        using (var afterLogout = new HttpRequestMessage(HttpMethod.Get, "/api/health"))
+        {
+            afterLogout.Headers.Add("Authorization", $"Bearer {sessionToken}");
+            afterLogout.Headers.Add("X-Hasp-Request", "1");
+            using var resp = await http.SendAsync(afterLogout);
+            Assert.Equal(System.Net.HttpStatusCode.Unauthorized, resp.StatusCode);
+        }
+    }
 }

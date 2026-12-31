@@ -51,6 +51,13 @@ public sealed record TelegramSettings(
     bool Enabled = false,
     string? ChatId = null);
 
+public sealed record AdminPasswordHash(
+    string Algorithm,
+    int Iterations,
+    string SaltBase64,
+    string HashBase64,
+    DateTimeOffset UpdatedAt);
+
 public sealed record SecretEntry(
     string Name,
     string Value,
@@ -134,7 +141,8 @@ public sealed record PolicyDocument(
     string[] DefaultScopes,
     TelegramSettings? Telegram = null,
     string? PublicBaseUrl = null,
-    int ApprovalTimeoutSeconds = 180)
+    int ApprovalTimeoutSeconds = 180,
+    AdminPasswordHash? AdminPassword = null)
 {
     public static PolicyDocument CreateDefault() => new(
         Version: 2,
@@ -143,7 +151,8 @@ public sealed record PolicyDocument(
         DefaultScopes: ["shared"],
         Telegram: new TelegramSettings(Enabled: false, ChatId: null),
         PublicBaseUrl: null,
-        ApprovalTimeoutSeconds: 180);
+        ApprovalTimeoutSeconds: 180,
+        AdminPassword: null);
 }
 
 public sealed record AuditEvent(

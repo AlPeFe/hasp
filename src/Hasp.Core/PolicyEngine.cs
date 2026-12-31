@@ -336,6 +336,121 @@ public sealed class PolicyEngine
         }
     }
 
+    public bool HasAdminPassword()
+    {
+        lock (_sync)
+        {
+            return _document.AdminPassword is not null &&
+                   !string.IsNullOrWhiteSpace(_document.AdminPassword.SaltBase64) &&
+                   !string.IsNullOrWhiteSpace(_document.AdminPassword.HashBase64);
+        }
+    }
+
+    public void SetAdminPassword(string password)
+    {
+        if (string.IsNullOrEmpty(password) || password.Length < 8)
+        {
+            throw new ArgumentException("Master password must be at least 8 characters (12+ recommended).", nameof(password));
+        }
+
+        if (password.Length > 1024)
+        {
+            throw new ArgumentException("Master password must not exceed 1024 characters.", nameof(password));
+        }
+
+        var salt = VaultCrypto.GenerateRandomBytes(VaultCrypto.SaltSizeBytes);
+        byte[] derived = VaultCrypto.DeriveKeyFromPassphrase(password, salt, VaultCrypto.Pbkdf2Iterations);
+        try
+        {
+            var record = new AdminPasswordHash(
+                Algorithm: "PBKDF2-SHA512",
+                Iterations: VaultCrypto.Pbkdf2Iterations,
+                SaltBase64: Convert.ToBase64String(salt),
+                HashBase64: Convert.ToBase64String(derived),
+                UpdatedAt: DateTimeOffset.UtcNow);
+
+            lock (_sync)
+            {
+                _document = _document with
+                {
+                    UpdatedAt = DateTimeOffset.UtcNow,
+                    AdminPassword = record
+                };
+                _store.Save(_document);
+            }
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(derived);
+            CryptographicOperations.ZeroMemory(salt);
+        }
+    }
+
+    public void ClearAdminPassword()
+    {
+        lock (_sync)
+        {
+            _document = _document with
+            {
+                UpdatedAt = DateTimeOffset.UtcNow,
+                AdminPassword = null
+            };
+            _store.Save(_document);
+        }
+    }
+
+    public bool VerifyAdminPassword(string? password)
+    {
+        if (string.IsNullOrEmpty(password) || password.Length > 1024)
+        {
+            return false;
+        }
+
+        AdminPasswordHash? stored;
+        lock (_sync)
+        {
+            stored = _document.AdminPassword;
+        }
+
+        if (stored is null ||
+            !string.Equals(stored.Algorithm, "PBKDF2-SHA512", StringComparison.Ordinal) ||
+            stored.Iterations < 100_000)
+        {
+            return false;
+        }
+
+        byte[] salt;
+        byte[] expectedHash;
+        try
+        {
+            salt = Convert.FromBase64String(stored.SaltBase64);
+            expectedHash = Convert.FromBase64String(stored.HashBase64);
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+
+        if (salt.Length < 16 || expectedHash.Length != VaultCrypto.KeySizeBytes)
+        {
+            CryptographicOperations.ZeroMemory(salt);
+            CryptographicOperations.ZeroMemory(expectedHash);
+            return false;
+        }
+
+        byte[] candidateHash = VaultCrypto.DeriveKeyFromPassphrase(password, salt, stored.Iterations);
+        try
+        {
+            return CryptographicOperations.FixedTimeEquals(candidateHash, expectedHash);
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(candidateHash);
+            CryptographicOperations.ZeroMemory(expectedHash);
+            CryptographicOperations.ZeroMemory(salt);
+        }
+    }
+
     private static readonly HashSet<string> DefaultBlockedLocalExecCommands = new(StringComparer.OrdinalIgnoreCase)
     {
         "sh", "sh.exe", "bash", "bash.exe", "zsh", "dash", "fish", "csh", "tcsh", "ksh", "busybox",

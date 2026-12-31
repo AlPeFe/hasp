@@ -52,6 +52,7 @@ public static class HaspCliApp
                 "rotate" => HandleRotate(subArgs, globalDir),
                 "rm" or "remove" or "delete" => HandleRm(subArgs, globalDir),
                 "profile" => HandleProfile(subArgs, globalDir),
+                "admin" => HandleAdmin(subArgs, globalDir),
                 "revoke" => HandleKillswitchRevoke(subArgs, globalDir),
                 "bitwarden" or "bw" => await HandleBitwardenAsync(subArgs, globalDir).ConfigureAwait(false),
                 "telegram" or "tg" => await HandleTelegramAsync(subArgs, globalDir).ConfigureAwait(false),
@@ -682,6 +683,72 @@ public static class HaspCliApp
         audit.Append("cli-admin", "profile.revoke", AuditDecision.Allow, note: $"profile={name}");
         Console.WriteLine($"Revoked agent profile '{name}'.");
         return 0;
+    }
+
+    private static int HandleAdmin(string[] args, string? globalDir)
+    {
+        if (args.Length == 0 || args[0] is "-h" or "--help")
+        {
+            Console.WriteLine("""
+                Usage: hasp admin <set-password|clear-password|status> [--dir <path>]
+
+                Manage the Web Console Master Password (stored as PBKDF2-SHA512 600,000 iterations
+                in policy.json; never stored in plaintext and never accepted as a CLI flag).
+                """);
+            return 0;
+        }
+
+        var action = args[0].ToLowerInvariant();
+        var dir = globalDir;
+        for (var i = 1; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--dir":
+                    dir = RequireValue(args, ref i, "--dir");
+                    break;
+                case "--password":
+                case "-p":
+                    return FailUsage("Refusing --password flag: never pass passwords in CLI argv. Pipe via stdin or use the hidden TTY prompt.");
+                default:
+                    return FailUsage($"Unknown option '{args[i]}' for 'hasp admin {action}'.");
+            }
+        }
+
+        var vaultDir = TerminalPrompt.ResolveVaultDir(dir);
+        var policy = PolicyEngine.LoadOrCreate(vaultDir);
+        var audit = AgenticAuditLog.OpenInDirectory(vaultDir);
+
+        switch (action)
+        {
+            case "set-password":
+            {
+                var password = Console.IsInputRedirected
+                    ? TerminalPrompt.ReadSecretFromStdinOrTty("New master password: ")
+                    : TerminalPrompt.ReadPassphrase("New master password (12+ chars recommended): ", confirm: true);
+                policy.SetAdminPassword(password);
+                audit.Append("cli-admin", "admin.password_set", AuditDecision.Allow, note: "PBKDF2-SHA512 600000 iterations");
+                Console.WriteLine("Updated Web Console Master Password (PBKDF2-SHA512, 600,000 iterations).");
+                return 0;
+            }
+
+            case "clear-password":
+            {
+                policy.ClearAdminPassword();
+                audit.Append("cli-admin", "admin.password_clear", AuditDecision.Allow);
+                Console.WriteLine("Cleared Web Console Master Password (token auth will be used).");
+                return 0;
+            }
+
+            case "status":
+            {
+                Console.WriteLine($"Master Password configured: {(policy.HasAdminPassword() ? "yes (PBKDF2-SHA512)" : "no (admin session token mode)")}");
+                return 0;
+            }
+
+            default:
+                return FailUsage($"Unknown admin action '{args[0]}'. Use set-password, clear-password, or status.");
+        }
     }
 
     private static int HandleKillswitchRevoke(string[] args, string? globalDir)
@@ -1855,6 +1922,7 @@ public static class HaspCliApp
               rotate     Rotate a local secret's value safely and increment rotation count
               rm         Remove a secret from the vault
               profile    Manage scoped agent profiles and tokens (add, list, revoke, rotate, rm)
+              admin      Configure Web Console Master Password (set-password, clear-password, status)
               revoke     Emergency killswitch: 'hasp revoke --all' revokes every active agent token
               bitwarden  Configure Bitwarden Free CLI integration (status, session, sync)
               telegram   Optional approval notifications via Telegram (status, enable, disable, test)

@@ -24,7 +24,8 @@ public sealed record HaspWebOptions(
     BitwardenSecretResolver? BitwardenResolver = null,
     ApprovalCoordinator? Approvals = null,
     SecretRequestCoordinator? SecretRequests = null,
-    TelegramNotifier? TelegramNotifier = null);
+    TelegramNotifier? TelegramNotifier = null,
+    bool AllowGeneratedAdminToken = true);
 
 public sealed class HaspWebServer : IAsyncDisposable
 {
@@ -170,9 +171,9 @@ public static class HaspWebHost
 
         var opts = options ?? new HaspWebOptions();
         var (host, port) = ValidateListenAddress(opts.ListenAddress, opts.AllowNonLoopback);
-        var adminToken = string.IsNullOrWhiteSpace(opts.AdminToken)
-            ? GenerateAdminToken()
-            : opts.AdminToken.Trim();
+        var adminToken = !string.IsNullOrWhiteSpace(opts.AdminToken)
+            ? opts.AdminToken.Trim()
+            : (opts.AllowGeneratedAdminToken && !policy.HasAdminPassword() ? GenerateAdminToken() : string.Empty);
 
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
@@ -272,9 +273,197 @@ public static class HaspWebHost
         var authFailLock = new Lock();
         var failedAuthWindows = new Dictionary<string, Queue<DateTimeOffset>>(StringComparer.Ordinal);
         var globalFailedAuthWindow = new Queue<DateTimeOffset>();
+        var failedLoginWindows = new Dictionary<string, Queue<DateTimeOffset>>(StringComparer.Ordinal);
+        var globalFailedLoginWindow = new Queue<DateTimeOffset>();
         const int maxFailedAuthPerMinute = 20;
         const int maxGlobalFailedAuthPerMinute = 200;
+        const int maxFailedLoginPerMinute = 5;
+        const int maxGlobalFailedLoginPerMinute = 50;
         const long maxBrokerRpcBytes = 1024 * 1024; // 1 MiB strict cap on remote agent RPC
+
+        var sessionLock = new Lock();
+        var adminSessions = new Dictionary<string, DateTimeOffset>(StringComparer.Ordinal);
+        var adminSessionLifetime = TimeSpan.FromHours(12);
+        const int maxConcurrentSessions = 64;
+
+        static string HashSessionToken(string rawToken)
+        {
+            var bytes = System.Text.Encoding.UTF8.GetBytes(rawToken);
+            try
+            {
+                return Convert.ToHexStringLower(SHA256.HashData(bytes));
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(bytes);
+            }
+        }
+
+        (string Token, DateTimeOffset ExpiresAt) IssueAdminSession()
+        {
+            var randomBytes = VaultCrypto.GenerateRandomBytes(24);
+            string rawToken;
+            try
+            {
+                rawToken = "hsp_sess_" + VaultCrypto.ToBase64Url(randomBytes);
+            }
+            finally
+            {
+                VaultCrypto.ZeroMemory(randomBytes);
+            }
+
+            var hash = HashSessionToken(rawToken);
+            var now = DateTimeOffset.UtcNow;
+            var expiresAt = now.Add(adminSessionLifetime);
+
+            lock (sessionLock)
+            {
+                foreach (var k in adminSessions.Where(kv => kv.Value <= now).Select(kv => kv.Key).ToArray())
+                {
+                    adminSessions.Remove(k);
+                }
+
+                while (adminSessions.Count >= maxConcurrentSessions)
+                {
+                    var oldestKey = adminSessions.OrderBy(kv => kv.Value).First().Key;
+                    adminSessions.Remove(oldestKey);
+                }
+
+                adminSessions[hash] = expiresAt;
+            }
+
+            return (rawToken, expiresAt);
+        }
+
+        bool IsValidAdminSession(string? candidateToken)
+        {
+            if (string.IsNullOrWhiteSpace(candidateToken) ||
+                !candidateToken.StartsWith("hsp_sess_", StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            var hash = HashSessionToken(candidateToken.Trim());
+            var now = DateTimeOffset.UtcNow;
+            lock (sessionLock)
+            {
+                if (!adminSessions.TryGetValue(hash, out var expiresAt))
+                {
+                    return false;
+                }
+
+                if (expiresAt <= now)
+                {
+                    adminSessions.Remove(hash);
+                    return false;
+                }
+
+                return true;
+            }
+        }
+
+        bool RevokeAdminSession(string? candidateToken)
+        {
+            if (string.IsNullOrWhiteSpace(candidateToken))
+            {
+                return false;
+            }
+
+            var hash = HashSessionToken(candidateToken.Trim());
+            lock (sessionLock)
+            {
+                return adminSessions.Remove(hash);
+            }
+        }
+
+        void RevokeOtherAdminSessions(string? keepToken)
+        {
+            var keepHash = string.IsNullOrWhiteSpace(keepToken) ? null : HashSessionToken(keepToken.Trim());
+            lock (sessionLock)
+            {
+                foreach (var k in adminSessions.Keys.ToArray())
+                {
+                    if (keepHash is null || !string.Equals(k, keepHash, StringComparison.Ordinal))
+                    {
+                        adminSessions.Remove(k);
+                    }
+                }
+            }
+        }
+
+        bool IsAdminAuthorized(HttpRequest req)
+        {
+            var supplied = ExtractBearerToken(req);
+            if (string.IsNullOrWhiteSpace(supplied))
+            {
+                return false;
+            }
+
+            if (IsValidAdminSession(supplied))
+            {
+                return true;
+            }
+
+            return !string.IsNullOrWhiteSpace(adminToken) && VaultCrypto.FixedTimeEqualsUtf8(supplied, adminToken);
+        }
+
+        bool IsLoginRateLimited(string ipKey)
+        {
+            var now = DateTimeOffset.UtcNow;
+            var cutoff = now.AddMinutes(-1);
+            lock (authFailLock)
+            {
+                while (globalFailedLoginWindow.Count > 0 && globalFailedLoginWindow.Peek() <= cutoff)
+                {
+                    globalFailedLoginWindow.Dequeue();
+                }
+
+                if (globalFailedLoginWindow.Count >= maxGlobalFailedLoginPerMinute)
+                {
+                    return true;
+                }
+
+                if (!failedLoginWindows.TryGetValue(ipKey, out var q))
+                {
+                    return false;
+                }
+
+                while (q.Count > 0 && q.Peek() <= cutoff)
+                {
+                    q.Dequeue();
+                }
+
+                return q.Count >= maxFailedLoginPerMinute;
+            }
+        }
+
+        void RecordFailedLogin(string ipKey)
+        {
+            var now = DateTimeOffset.UtcNow;
+            var cutoff = now.AddMinutes(-1);
+            lock (authFailLock)
+            {
+                while (globalFailedLoginWindow.Count > 0 && globalFailedLoginWindow.Peek() <= cutoff)
+                {
+                    globalFailedLoginWindow.Dequeue();
+                }
+
+                globalFailedLoginWindow.Enqueue(now);
+
+                if (!failedLoginWindows.TryGetValue(ipKey, out var q))
+                {
+                    q = new Queue<DateTimeOffset>();
+                    failedLoginWindows[ipKey] = q;
+                }
+
+                while (q.Count > 0 && q.Peek() <= cutoff)
+                {
+                    q.Dequeue();
+                }
+
+                q.Enqueue(now);
+            }
+        }
 
         static string GetClientIpKey(HttpContext ctx)
         {
@@ -372,11 +561,11 @@ public static class HaspWebHost
                     return;
                 }
 
-                if (!IsAuthorized(context.Request, adminToken))
+                if (!IsAdminAuthorized(context.Request))
                 {
                     RecordFailedAuth(ipKey);
                     context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-                    await WriteJsonAsync(context.Response, new { error = "Unauthorized: missing or invalid admin bearer token." }).ConfigureAwait(false);
+                    await WriteJsonAsync(context.Response, new { error = "Unauthorized: missing, invalid, or expired admin session." }).ConfigureAwait(false);
                     return;
                 }
 
@@ -388,7 +577,8 @@ public static class HaspWebHost
                 }
             }
             else if (context.Request.Path.StartsWithSegments("/broker", StringComparison.OrdinalIgnoreCase) ||
-                     context.Request.Path.StartsWithSegments("/request-api", StringComparison.OrdinalIgnoreCase))
+                     context.Request.Path.StartsWithSegments("/request-api", StringComparison.OrdinalIgnoreCase) ||
+                     context.Request.Path.StartsWithSegments("/auth", StringComparison.OrdinalIgnoreCase))
             {
                 context.Response.Headers["Cache-Control"] = "no-store";
                 context.Response.Headers["Pragma"] = "no-cache";
@@ -408,6 +598,79 @@ public static class HaspWebHost
                 await ctx.Response.Body.WriteAsync(captured.Bytes, ctx.RequestAborted).ConfigureAwait(false);
             });
         }
+
+        // Admin auth endpoints (Master Password -> ephemeral in-memory session token).
+        app.MapGet("/auth/mode", () => Results.Json(new
+        {
+            passwordEnabled = policy.HasAdminPassword(),
+            tokenAuthEnabled = !string.IsNullOrWhiteSpace(adminToken)
+        }, HaspJson.Compact));
+
+        app.MapPost("/auth/login", async (HttpRequest req) =>
+        {
+            if (!HasValidCsrfHeader(req))
+            {
+                return Results.Json(
+                    new { error = $"Forbidden: missing required {CsrfHeaderName}: {CsrfHeaderValue} header." },
+                    HaspJson.Compact,
+                    statusCode: StatusCodes.Status403Forbidden);
+            }
+
+            if (!policy.HasAdminPassword())
+            {
+                return Results.Json(
+                    new { error = "Master password login is not configured. Use the admin session token or run 'hasp admin set-password'." },
+                    HaspJson.Compact,
+                    statusCode: StatusCodes.Status400BadRequest);
+            }
+
+            var ipKey = GetClientIpKey(req.HttpContext);
+            if (IsLoginRateLimited(ipKey))
+            {
+                return Results.Json(
+                    new { error = "Too many failed master password attempts. Try again in one minute." },
+                    HaspJson.Compact,
+                    statusCode: StatusCodes.Status429TooManyRequests);
+            }
+
+            var body = await ReadJsonAsync<AdminLoginRequest>(req).ConfigureAwait(false);
+            if (body is null || string.IsNullOrEmpty(body.Password))
+            {
+                RecordFailedLogin(ipKey);
+                return Results.Json(new { error = "Master password is required." }, HaspJson.Compact, statusCode: StatusCodes.Status400BadRequest);
+            }
+
+            if (!policy.VerifyAdminPassword(body.Password))
+            {
+                RecordFailedLogin(ipKey);
+                auditLog.Append("admin", "auth.login", AuditDecision.DenyPolicy, note: $"Invalid master password from {ipKey}");
+                return Results.Json(new { error = "Invalid master password." }, HaspJson.Compact, statusCode: StatusCodes.Status401Unauthorized);
+            }
+
+            var (sessionToken, expiresAt) = IssueAdminSession();
+            auditLog.Append("admin", "auth.login", AuditDecision.Allow, note: $"Master password login succeeded (expires={expiresAt:O})");
+            return Results.Json(new { token = sessionToken, expiresAt }, HaspJson.Compact);
+        });
+
+        app.MapPost("/auth/logout", (HttpRequest req) =>
+        {
+            if (!HasValidCsrfHeader(req))
+            {
+                return Results.Json(
+                    new { error = $"Forbidden: missing required {CsrfHeaderName}: {CsrfHeaderValue} header." },
+                    HaspJson.Compact,
+                    statusCode: StatusCodes.Status403Forbidden);
+            }
+
+            var supplied = ExtractBearerToken(req);
+            var revoked = RevokeAdminSession(supplied);
+            if (revoked)
+            {
+                auditLog.Append("admin", "auth.logout", AuditDecision.Allow, note: "Admin web session revoked on lock/logout.");
+            }
+
+            return Results.Json(new { loggedOut = true, revoked }, HaspJson.Compact);
+        });
 
         // One-time secret request SPA route (/request/{token})
         var indexAsset = embeddedAssets["/"];
@@ -665,6 +928,36 @@ public static class HaspWebHost
                 note: $"Declined request from {declined.AgentProfile}");
 
             return Results.Json(new { declined = true, status = declined.Status }, HaspJson.Compact);
+        });
+
+        app.MapPost("/api/admin/password", async (HttpRequest req) =>
+        {
+            var body = await ReadJsonAsync<UpdateAdminPasswordRequest>(req).ConfigureAwait(false);
+            if (body is null || string.IsNullOrEmpty(body.NewPassword))
+            {
+                return BadRequest("New master password is required.");
+            }
+
+            if (policy.HasAdminPassword())
+            {
+                if (string.IsNullOrEmpty(body.CurrentPassword) || !policy.VerifyAdminPassword(body.CurrentPassword))
+                {
+                    auditLog.Append("admin", "admin.password_change", AuditDecision.DenyPolicy, note: "Current master password verification failed.");
+                    return Results.Json(new { error = "Current master password is incorrect." }, HaspJson.Compact, statusCode: StatusCodes.Status401Unauthorized);
+                }
+            }
+
+            try
+            {
+                policy.SetAdminPassword(body.NewPassword);
+                RevokeOtherAdminSessions(ExtractBearerToken(req));
+                auditLog.Append("admin", "admin.password_change", AuditDecision.Allow, note: "Master password updated via web console; other sessions revoked.");
+                return Results.Json(new { updated = true }, HaspJson.Compact);
+            }
+            catch (ArgumentException ex)
+            {
+                return BadRequest(ex.Message);
+            }
         });
 
         // Health
@@ -1363,17 +1656,6 @@ public static class HaspWebHost
         return authHeader["Bearer ".Length..].Trim();
     }
 
-    private static bool IsAuthorized(HttpRequest request, string expectedToken)
-    {
-        var supplied = ExtractBearerToken(request);
-        if (string.IsNullOrWhiteSpace(supplied))
-        {
-            return false;
-        }
-
-        return VaultCrypto.FixedTimeEqualsUtf8(supplied, expectedToken);
-    }
-
     private static bool HasValidCsrfHeader(HttpRequest request)
     {
         var headerVal = request.Headers[CsrfHeaderName].FirstOrDefault();
@@ -1427,6 +1709,10 @@ public static class HaspWebHost
 
         return map;
     }
+
+    private sealed record AdminLoginRequest(string Password);
+
+    private sealed record UpdateAdminPasswordRequest(string? CurrentPassword, string NewPassword);
 
     private sealed record SetSecretRequest(
         string Name,

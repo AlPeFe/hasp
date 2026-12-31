@@ -86,8 +86,16 @@
     drawerClose: document.getElementById("drawer-close"),
     authGate: document.getElementById("auth-gate"),
     authForm: document.getElementById("auth-form"),
+    authTitle: document.getElementById("auth-title"),
+    authDesc: document.getElementById("auth-desc"),
+    authInputLabel: document.getElementById("auth-input-label"),
     authTokenInput: document.getElementById("auth-token-input"),
     authError: document.getElementById("auth-error"),
+    adminPwdForm: document.getElementById("admin-pwd-form"),
+    adminPwdCurrentWrap: document.getElementById("admin-pwd-current-wrap"),
+    adminPwdCurrent: document.getElementById("admin-pwd-current"),
+    adminPwdNew: document.getElementById("admin-pwd-new"),
+    adminPwdConfirm: document.getElementById("admin-pwd-confirm"),
     themeToggle: document.getElementById("theme-toggle"),
     themeLabel: document.getElementById("theme-label"),
     lockBtn: document.getElementById("lock-btn"),
@@ -124,7 +132,40 @@
     }
   }
 
+  function applyAuthModeUi() {
+    if (state.authMode && state.authMode.passwordEnabled) {
+      if (els.authTitle) els.authTitle.textContent = "Unlock Hasp vault";
+      if (els.authDesc) els.authDesc.textContent = "Enter your master password to open an ephemeral admin session (revoked on lock).";
+      if (els.authInputLabel) els.authInputLabel.textContent = "Master password";
+      els.authTokenInput.placeholder = "Enter master password";
+      els.authTokenInput.classList.remove("mono");
+      els.authTokenInput.setAttribute("autocomplete", "current-password");
+      if (els.adminPwdCurrentWrap) els.adminPwdCurrentWrap.classList.remove("hidden");
+    } else {
+      if (els.authTitle) els.authTitle.textContent = "Unlock admin console";
+      if (els.authDesc) els.authDesc.textContent = "Enter the admin session token printed by haspd. The token stays in this tab session only.";
+      if (els.authInputLabel) els.authInputLabel.textContent = "Admin session token";
+      els.authTokenInput.placeholder = "hsp_admin_...";
+      els.authTokenInput.classList.add("mono");
+      els.authTokenInput.setAttribute("autocomplete", "off");
+      if (els.adminPwdCurrentWrap) els.adminPwdCurrentWrap.classList.add("hidden");
+    }
+  }
+
+  async function loadAuthMode() {
+    try {
+      const r = await fetch("/auth/mode", { credentials: "same-origin" });
+      if (r.ok) {
+        state.authMode = await r.json();
+      }
+    } catch {
+      state.authMode = { passwordEnabled: false, tokenAuthEnabled: true };
+    }
+    applyAuthModeUi();
+  }
+
   function showAuthGate(message) {
+    applyAuthModeUi();
     els.authGate.classList.remove("hidden");
     if (message) {
       els.authError.textContent = message;
@@ -1633,18 +1674,66 @@
       applyTheme(current === "dark" ? "light" : "dark");
     });
 
-    els.lockBtn.addEventListener("click", () => {
+    els.lockBtn.addEventListener("click", async () => {
+      const prevToken = state.token;
       state.token = "";
       sessionStorage.removeItem(SESSION_TOKEN_KEY);
       els.tokenReveal.classList.add("hidden");
       els.tokenRevealValue.textContent = "";
+      if (prevToken && prevToken.startsWith("hsp_sess_")) {
+        try {
+          await fetch("/auth/logout", {
+            method: "POST",
+            headers: {
+              "X-Hasp-Request": "1",
+              "Authorization": "Bearer " + prevToken,
+            },
+            credentials: "same-origin",
+          });
+        } catch {
+          // Best-effort server-side session revocation.
+        }
+      }
       showAuthGate("");
     });
 
     els.authForm.addEventListener("submit", async (e) => {
       e.preventDefault();
-      const candidate = els.authTokenInput.value.trim();
-      if (!candidate) return;
+      const raw = els.authTokenInput.value;
+      if (!raw) return;
+
+      const usePassword = Boolean(state.authMode && state.authMode.passwordEnabled) &&
+        !raw.trim().startsWith("hsp_admin_");
+
+      if (usePassword) {
+        try {
+          const r = await fetch("/auth/login", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Hasp-Request": "1",
+            },
+            credentials: "same-origin",
+            body: JSON.stringify({ password: raw }),
+          });
+          const body = await safeReadJson(r);
+          if (!r.ok || !body || !body.token) {
+            throw new Error((body && body.error) || "Invalid master password.");
+          }
+          state.token = body.token;
+          sessionStorage.setItem(SESSION_TOKEN_KEY, body.token);
+          els.authTokenInput.value = "";
+          hideAuthGate();
+          await bootstrapData();
+        } catch (err) {
+          state.token = "";
+          sessionStorage.removeItem(SESSION_TOKEN_KEY);
+          showAuthGate(err.message || "Invalid master password.");
+        }
+        return;
+      }
+
+      const candidate = raw.trim();
       state.token = candidate;
       try {
         await apiFetch("/api/secrets");
@@ -1750,6 +1839,34 @@
       });
     }
 
+    if (els.adminPwdForm) {
+      els.adminPwdForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const next = els.adminPwdNew.value;
+        const confirm = els.adminPwdConfirm.value;
+        if (next !== confirm) {
+          showToast("New passwords do not match.", "err");
+          return;
+        }
+        try {
+          await apiFetch("/api/admin/password", {
+            method: "POST",
+            json: {
+              currentPassword: els.adminPwdCurrent ? els.adminPwdCurrent.value : null,
+              newPassword: next,
+            },
+          });
+          if (els.adminPwdCurrent) els.adminPwdCurrent.value = "";
+          els.adminPwdNew.value = "";
+          els.adminPwdConfirm.value = "";
+          await loadAuthMode();
+          showToast("Master password updated. Other sessions revoked.", "ok");
+        } catch (err) {
+          showToast("Password update failed: " + err.message, "err");
+        }
+      });
+    }
+
     document.getElementById("btn-copy-token").addEventListener("click", async () => {
       try {
         await navigator.clipboard.writeText(els.tokenRevealValue.textContent || "");
@@ -1811,6 +1928,7 @@
     bindEvents();
     renderHeader();
     updateExportModeUi();
+    await loadAuthMode();
     await loadHealth();
     if (!state.token) {
       showAuthGate("");

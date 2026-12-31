@@ -182,7 +182,8 @@ public static class DaemonEntrypoint
                 baseUrlProvider: () => resolvedUiBaseUrl);
 
             var generatedAdminToken = false;
-            if (string.IsNullOrWhiteSpace(adminToken))
+            var hasMasterPassword = policy.HasAdminPassword();
+            if (string.IsNullOrWhiteSpace(adminToken) && !hasMasterPassword)
             {
                 adminToken = $"hsp_admin_{VaultCrypto.ToBase64Url(VaultCrypto.GenerateRandomBytes(24))}";
                 generatedAdminToken = true;
@@ -249,14 +250,19 @@ public static class DaemonEntrypoint
                             BitwardenResolver: bwResolver,
                             Approvals: approvals,
                             SecretRequests: secretRequests,
-                            TelegramNotifier: telegram),
+                            TelegramNotifier: telegram,
+                            AllowGeneratedAdminToken: !hasMasterPassword),
                         shutdownCts.Token).ConfigureAwait(false);
 
                     resolvedUiBaseUrl = webServer.ListenUrl;
                     Console.Error.WriteLine($"Web UI + Remote Broker RPC listening on {webServer.ListenUrl} (PR_SET_DUMPABLE={(nonDumpable ? "0" : "default")})");
-                    if (generatedAdminToken)
+                    if (hasMasterPassword)
                     {
-                        Console.Error.WriteLine($"Ephemeral admin token (set HASP_ADMIN_TOKEN to configure): {webServer.AdminToken}");
+                        Console.Error.WriteLine($"Web UI auth: Master Password (PBKDF2-SHA512){(!string.IsNullOrWhiteSpace(adminToken) ? " + HASP_ADMIN_TOKEN" : "")}");
+                    }
+                    else if (generatedAdminToken)
+                    {
+                        Console.Error.WriteLine($"Ephemeral admin token (set HASP_ADMIN_TOKEN or run 'hasp admin set-password'): {webServer.AdminToken}");
                     }
                 }
 

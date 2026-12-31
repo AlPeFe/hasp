@@ -471,6 +471,28 @@
               </div>
             </form>
           </div>
+
+          <div class="surface-panel panel-padded">
+            <h2>Master Password</h2>
+            <p class="panel-desc">Stored only as a PBKDF2-SHA512 hash (600,000 iterations). Changing it immediately revokes all other active web sessions.</p>
+            <form id="admin-pwd-form" class="form-stack">
+              <div class="field-group" id="admin-pwd-current-wrap">
+                <label class="field-label" for="admin-pwd-current">Current master password</label>
+                <input type="password" id="admin-pwd-current" class="input" autocomplete="current-password" />
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="admin-pwd-new">New master password (12+ chars recommended)</label>
+                <input type="password" id="admin-pwd-new" class="input" minlength="8" autocomplete="new-password" required />
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="admin-pwd-confirm">Confirm new master password</label>
+                <input type="password" id="admin-pwd-confirm" class="input" minlength="8" autocomplete="new-password" required />
+              </div>
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary btn-sm">Update Master Password</button>
+              </div>
+            </form>
+          </div>
         </div>
       </section>
     </main>
@@ -545,19 +567,20 @@
     <div id="drawer-body" class="drawer-body"></div>
   </aside>
 
-  <!-- Admin Token Auth Gate -->
+  <!-- Admin Auth Gate (Master Password or Session Token) -->
   <div id="auth-gate" class="auth-gate hidden" role="dialog" aria-modal="true" aria-labelledby="auth-title">
     <div class="auth-card">
       <div class="auth-brand">
         <img class="brand-mark" src="/logo.svg" alt="" width="24" height="24" />
         <span class="brand-name">Hasp</span>
       </div>
-      <h2 id="auth-title">Unlock admin console</h2>
-      <p class="panel-desc">Enter the admin session token printed by <span class="mono">haspd</span>. The token stays in this tab session only.</p>
-      <form id="auth-form" class="form-stack">
+      <h2 id="auth-title">Unlock Hasp vault</h2>
+      <p class="panel-desc" id="auth-desc">Enter your master password to start a short-lived admin session.</p>
+      <form id="auth-form" class="form-stack" autocomplete="on">
+        <input type="text" name="username" value="hasp-admin" autocomplete="username" class="sr-only" tabindex="-1" aria-hidden="true" readonly />
         <div class="field-group">
-          <label class="field-label" for="auth-token-input">Admin session token</label>
-          <input type="password" id="auth-token-input" class="input mono" placeholder="hsp_admin_..." autocomplete="off" required />
+          <label class="field-label" id="auth-input-label" for="auth-token-input">Master password</label>
+          <input type="password" id="auth-token-input" name="password" class="input" placeholder="Enter master password" autocomplete="current-password" required />
         </div>
         <p id="auth-error" class="form-error hidden" role="alert"></p>
         <button type="submit" class="btn btn-primary btn-full" id="auth-submit">Unlock console</button>
