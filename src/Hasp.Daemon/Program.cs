@@ -336,7 +336,7 @@ public static class DaemonEntrypoint
               --dir <path>                 Vault directory (default: $HASP_DIR or ~/.hasp)
               --socket <path>              Unix domain socket path (default: $HASP_SOCKET or /run/hasp/hasp.sock)
               --ui-listen <host:port>      Enable Web UI + remote agent RPC (loopback only by default, e.g. 127.0.0.1:8443)
-              --public-url <url>           Public base URL for one-time request links (e.g. https://hasp.alpefe.me)
+              --public-url <url>           Public base URL for one-time request links (e.g. https://hasp.example.com)
               --unsafe-allow-non-loopback  Allow binding --ui-listen to a non-loopback address (NOT recommended)
               --passphrase                 Unlock passphrase-protected vault (reads HASP_PASSPHRASE or TTY)
               -v, --version                Print version

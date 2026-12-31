@@ -1,87 +1,144 @@
-<p align="left">
-  <img src="src/Hasp.Web/wwwroot/logo.svg" alt="Hasp mark" width="40" height="40" />
+<p align="center">
+  <img src="assets/banner.svg" alt="Hasp: Blind secret broker for AI agents" width="100%" />
+</p>
+
+<p align="center">
+  <a href="https://github.com/AlPeFe/hasp/actions/workflows/ci.yml"><img src="https://github.com/AlPeFe/hasp/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-000080?style=flat-square" alt="License: MIT" /></a>
+  <img src="https://img.shields.io/badge/.NET-10-512BD4?style=flat-square" alt=".NET 10" />
+  <img src="https://img.shields.io/badge/Hasp.Core-0%20NuGet%20deps-008080?style=flat-square" alt="Zero NuGet dependencies in Core" />
 </p>
 
 # Hasp
 
 **Blind secret broker for AI agents. Use secrets without seeing them.**
 
-AI coding agents need API keys, registry tokens, and service credentials to test endpoints, open pull requests, and run deployment commands. Handing those tokens directly to an agent via `.env` files or environment dumps puts plaintext secrets inside the model context window and exposes them to prompt injection.
+AI coding agents need API tokens and service credentials to test endpoints, open pull requests, and automate tasks. Pasting keys into chat or `.env` files puts reusable bearer credentials inside the model context window, provider logs, and prompt-injection reach.
 
-Hasp keeps encrypted credentials inside a local daemon (`haspd`) — or links items directly from **Bitwarden Free / Vaultwarden** via `bw` without duplicating passwords — and exposes a scoped MCP interface (`hasp mcp`) over local Unix sockets or remote HTTPS (for example behind **Cloudflare Tunnel + Cloudflare Access**). Agents reference secrets by handle (`{{secret:github_token}}` or env injection). Hasp enforces per-agent scopes, per-secret `allowed_hosts`, HTTP `allowed_methods` and `allowed_paths`, optional human approvals (for both blind use and one-time break-glass raw reads, with toggleable Telegram alerts), strips HTTP redirects, scrubs raw/URL/Base64/JSON-escaped leaks from outputs, and writes every action into a hash-chained audit log anchored inside `vault.enc`.
+Hasp isolates secret custody inside a local or home-hosted daemon (`haspd`) and exposes a scoped MCP server (`hasp mcp`) over Unix sockets or remote HTTPS (for example behind Cloudflare Tunnel and Cloudflare Access). Each secret can live in Hasp's local encrypted `vault.enc` (`AES-256-GCM`) or stay in **Bitwarden Free / Vaultwarden** via the `bw` CLI without copying passwords. Agents only ever see handles (`{{secret:github_token}}`), never plaintext values.
 
-## How Hasp compares
+## Key Capabilities
 
-| Capability | Hasp | SOPS | Bitwarden Secrets (`bws`) | Keyward | Infisical |
+- **Selectable storage per secret:** store values locally in `vault.enc` (`AES-256-GCM` + `PBKDF2-SHA512` 600k + `HKDF-SHA256`) or link existing items directly from **Bitwarden Free / Vaultwarden** (`bw://item/password`, `fields.<Name>`, `username`, `notes`, `totp`).
+- **Host, HTTP method, and URL path rules:** enforce `allowed_hosts` with DNS pinning and SSRF blocking, restrict HTTP verbs (`--methods GET,POST`) and path globs (`--paths /repos/org/**`), reject `..` / `%2F` / `%5C` / `%25` parser bypasses, and block 3xx redirects.
+- **Human approvals (`ask` and break-glass `ask_raw`):** require a human Approve/Deny click for sensitive blind calls, or allow one-time break-glass raw reads (`hasp_get`) with an explicit reason instead of leaving raw access permanently open.
+- **Optional Telegram notifications:** toggle Telegram inline Approve/Deny buttons on or off at any time in Settings or CLI. Off by default with zero network traffic; bot tokens stay encrypted inside `vault.enc`.
+- **Zero-chat secret intake (`hasp_request_secret`):** when an agent needs a missing credential, Hasp generates a single-use browser link (`/request/<token>`, 10-minute TTL) where you store it in `vault.enc` or link Bitwarden directly.
+- **Multi-encoding redaction and anchored audit log:** scrubs raw, URL-encoded, Base64, and JSON-escaped leaks from responses and subprocess output. Logs every request in a SHA-256 hash chain (`audit.jsonl`) anchored inside `vault.enc` to catch truncation or full-log rebuilds.
+- **Remote home-hosted access:** keep `haspd` bound to `127.0.0.1:8443` behind Cloudflare Tunnel + Cloudflare Access, and connect `hasp mcp` from any machine over HTTPS with Service Token headers.
+- **Instant killswitch:** `hasp revoke --all` invalidates every active agent token in one command without deleting stored secrets.
+
+## Web Console
+
+<p align="center">
+  <img src="assets/screenshot-secrets.png" alt="Hasp Web Console: Secrets view showing vault.enc and Bitwarden Free backends with method/path rules and approval badges" width="100%" />
+</p>
+
+<details>
+<summary>More screenshots: Agentic Audit &amp; Settings (Bitwarden Free, Optional Telegram, Cloudflare URL)</summary>
+<br />
+<p align="center">
+  <img src="assets/screenshot-audit.png" alt="Hasp Web Console: Agentic Audit hash-chain verification and per-agent stats" width="100%" />
+</p>
+<p align="center">
+  <img src="assets/screenshot-settings.png" alt="Hasp Web Console: Bitwarden Free CLI, optional Telegram toggle, and Cloudflare Tunnel URL" width="100%" />
+</p>
+</details>
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Agent["AI Agent (T3 / Hermes / Claude / Codex)"] -->|"MCP stdio + HASP_TOKEN"| Mcp["hasp mcp"]
+    Mcp -->|"Unix Socket (local) or HTTPS + CF Access (remote)"| Daemon["haspd BrokerService"]
+    Browser["Admin Console & /request/* (127.0.0.1 / CF Access)"] -->|"Bearer + X-Hasp-Request"| Web["Hasp.Web"]
+    Web --> Core["Hasp.Core (0 NuGet deps)"]
+    Daemon --> Core
+    Core --> Vault["vault.enc (AES-256-GCM + Audit Anchor)"]
+    Core --> BW["Bitwarden Free (bw CLI, optional)"]
+    Core --> Audit["audit.jsonl (SHA-256 chain)"]
+    Daemon -->|"Host + Method + Path + No 3xx"| Http["External APIs"]
+    Daemon -.->|"Optional toggle"| Tg["Telegram Approve / Deny"]
+```
+
+## How Hasp Compares
+
+| Capability | Hasp | fnox | OneCLI | Bitwarden Secrets (`bws`) | SOPS |
 |---|---|---|---|---|---|
-| Primary model | Blind broker for AI agents | Encrypted files in Git | Cloud secret vault CLI | Local secret proxy | Full secrets platform |
-| Agent never sees plaintext | Yes (default) | No | No | Yes | Partial (CLI injects env) |
-| Native MCP stdio server | Built in (`hasp mcp`) | No | No | Yes | External / plugin |
-| Per-secret `allowed_hosts` + SSRF check | Built in, redirects blocked | No | No | Host rules | No |
-| Multi-encoding output redaction | Raw, URL, Base64, JSON-escaped | No | No | Basic | No |
-| Tamper-evident hash-chained audit | Built in (`audit.jsonl`) | No | Cloud logs | Logs | Cloud / DB logs |
-| Encrypted portable backup (`.hasp.enc`) | Built in (PBKDF2-SHA512 + AES-GCM) | Native files | Export | No | Platform backup |
-| Runtime dependencies | .NET 10 BCL only (0 third-party NuGet in Core) | Go + KMS/age | Cloud SaaS | Local runtime | Postgres + Redis + Node |
+| Blind egress injection (agent never sees plaintext) | Yes (`hasp_http`) | Yes (`proxy run`) | Yes (gateway) | No | No |
+| Local encrypted vault + Bitwarden Free side-by-side | Yes (`vault.enc` + `bw`) | Yes (~30 providers) | Yes (Pro/Cloud or self-host) | Cloud SaaS | Encrypted Git files |
+| Per-secret host + HTTP method + path rules | Yes | Yes | Per-service / tool | No | No |
+| Human approval (`ask`) + one-time raw break-glass | Yes (Web + optional Telegram) | Request flow only | Yes (3 min timeout) | No | No |
+| One-time browser intake (`request_secret`) | Yes (`/request/<token>`) | Yes (`fnox mcp`) | No | No | No |
+| Anchored SHA-256 audit log | Yes (anchored in `vault.enc`) | Plain request log | Cloud / DB logs | Cloud logs | No |
+| Zero external database / Docker required | Yes (.NET 10 single solution) | Yes (single binary) | No (Docker + PGlite) | SaaS | Yes |
 
 ## Requirements
 
-- .NET 10 SDK (`net10.0`)
+- [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) (`net10.0`)
 - Linux or macOS (hardened `systemd` unit included in [`deploy/haspd.service`](deploy/haspd.service))
+- Optional: official Bitwarden CLI (`bw`) if you want to link items from Bitwarden Free or Vaultwarden
 
 ## Quickstart
 
-Build the solution:
+### 1. Build
 
 ```bash
 dotnet build Hasp.sln -c Release
 ```
 
-Initialize a vault directory (creates `vault.enc`, `master.key` at mode `0600`, and `policy.json`):
+### 2. Initialize a vault
+
+Creates `vault.enc`, `master.key` (mode `0600`), and `policy.json`:
 
 ```bash
 hasp init --dir ~/.local/share/hasp
 ```
 
-Store a local secret in `vault.enc` without putting its value in shell history or `argv`:
+### 3. Add secrets (Local `vault.enc` or Bitwarden Free)
+
+Store a local secret via stdin or hidden TTY prompt (values are rejected as CLI flags):
 
 ```bash
-printf '%s' 'ghp_example_secret_value' | hasp set github_token \
+printf '%s' 'ghp_example_token' | hasp set github_token \
   --dir ~/.local/share/hasp \
   --scopes shared,t3 \
   --hosts api.github.com \
   --methods GET,POST \
-  --paths /repos/myorg/** \
-  --desc "GitHub API token for issue and PR automation"
+  --paths '/repos/acme/**' \
+  --desc "GitHub PR and issue automation"
 ```
 
-Or link an existing item directly from **Bitwarden Free / Vaultwarden** (`bw` CLI) without copying its password into `vault.enc`:
+Or link an existing item from **Bitwarden Free / Vaultwarden** without copying its password into `vault.enc`:
 
 ```bash
-# Unlock Bitwarden once and store encrypted BW_SESSION in vault.enc (or pass BW_SESSION env)
+# Store encrypted BW_SESSION in vault.enc (or pass BW_SESSION in haspd's environment)
 bw unlock --raw | hasp bitwarden session --dir ~/.local/share/hasp
 
-hasp set stripe_key \
+hasp set stripe_live \
   --dir ~/.local/share/hasp \
   --backend bitwarden \
   --bw-ref "bw://Stripe API/fields.API_KEY" \
   --scopes shared,t3 \
   --hosts api.stripe.com \
   --methods GET,POST \
+  --paths '/v1/charges/**' \
   --require-approval \
   --allow-approval-raw-read
 ```
 
-Create an agent profile and save the one-time token printed to stdout:
+### 4. Create a scoped agent profile
 
 ```bash
 hasp profile add t3 \
   --dir ~/.local/share/hasp \
   --scopes shared,t3 \
-  --allow-exec \
   --rpm 60
 ```
 
-Start the broker daemon with the loopback admin web console:
+Save the one-time `HASP_TOKEN` printed to stdout. Hasp stores only its SHA-256 hash.
+
+### 5. Run the daemon and Web Console
 
 ```bash
 haspd \
@@ -90,67 +147,68 @@ haspd \
   --ui-listen 127.0.0.1:8443
 ```
 
-`haspd` refuses any non-loopback `--ui-listen` address unless `--unsafe-allow-non-loopback` is passed explicitly.
+`haspd` refuses non-loopback `--ui-listen` bindings unless `--unsafe-allow-non-loopback` is passed explicitly, and sets `prctl(PR_SET_DUMPABLE, 0)` on Linux to block memory inspection.
 
-## MCP setup for AI agents
+## MCP Setup (Local or Home-Hosted via Cloudflare Access)
 
-Hasp includes a native MCP JSON-RPC 2.0 server (`hasp mcp`) that authenticates via `HASP_TOKEN` (over local Unix socket OR remote HTTPS via `HASP_URL` + optional Cloudflare Access Service Token) and exposes six tools:
+`hasp mcp` exposes six JSON-RPC 2.0 tools:
 
-- `hasp_list`: inspect visible secret handles, backend (`Local`/`Bitwarden`), scopes, and host/method/path rules (never values).
-- `hasp_http`: perform an HTTP call with server-side `{{secret:NAME}}` substitution, `allowed_hosts` + `allowed_methods` + `allowed_paths` validation, optional human approval (`ask`), no auto-redirects, and response scrubbing.
-- `hasp_exec`: execute an allowlisted binary via `ArgumentList` (no shell interpolation) with allowed secrets injected as child env vars and scrubbed stdout/stderr.
-- `hasp_get`: raw secret read, denied by default unless both the agent profile and secret enable `allowRawRead`, OR the secret enables one-time human-approved break-glass reads (`--allow-approval-raw-read`).
-- `hasp_request_secret`: generate a one-time browser URL (`/request/<token>`, 10-minute TTL) so the human can store a missing secret in `vault.enc` or link Bitwarden without ever pasting the secret into chat.
-- `hasp_audit_summary`: inspect recent audit activity, redaction counts, and anomaly flags.
+| Tool | Purpose |
+|---|---|
+| `hasp_list` | List visible secret handles, backends, scopes, and host/method/path rules (never values) |
+| `hasp_http` | Perform HTTP calls with server-side `{{secret:NAME}}` substitution, policy enforcement, and output redaction |
+| `hasp_exec` | Run an allowlisted binary (`--allow-commands`) with env-only injection and scrubbed stdout/stderr |
+| `hasp_get` | Raw secret read: blocked by default unless both opt in or one-time human approval (`--allow-approval-raw-read`) is granted |
+| `hasp_request_secret` | Generate a single-use browser link (`/request/<token>`) so the operator can store a missing secret without pasting it in chat |
+| `hasp_audit_summary` | Inspect hash-chain status, request totals, redactions, and anomaly flags |
 
-Optional Telegram notifications (with Approve/Deny buttons) are **off by default** and can be toggled on/off at any time in the Web UI (`Settings`) or via `hasp telegram enable|disable`.
+To connect from any remote laptop or server to a home-hosted `haspd` behind **Cloudflare Tunnel + Cloudflare Access**:
 
-Ready-to-use configuration snippets for T3 Code, Hermes, Claude Code, Codex, and **remote Cloudflare Tunnel + Cloudflare Access** live in [`deploy/mcp-configs.md`](deploy/mcp-configs.md).
+```json
+{
+  "mcpServers": {
+    "hasp": {
+      "command": "hasp",
+      "args": ["mcp"],
+      "env": {
+        "HASP_URL": "https://hasp.example.com",
+        "HASP_TOKEN": "${HASP_TOKEN_LAPTOP}",
+        "HASP_CF_ACCESS_CLIENT_ID": "${CF_ACCESS_CLIENT_ID}",
+        "HASP_CF_ACCESS_CLIENT_SECRET": "${CF_ACCESS_CLIENT_SECRET}"
+      }
+    }
+  }
+}
+```
 
-## Agentic audit log
+Full client configs for T3 Code, Hermes, Claude Code, Codex, SSH, and Cloudflare Access are in [`deploy/mcp-configs.md`](deploy/mcp-configs.md).
 
-Every broker request is appended to `audit.jsonl` with a SHA-256 hash chain linking each sequence number to the previous entry.
+## Audit, Backup, Optional Telegram, and Killswitch
 
 ```bash
-# Tail recent agent activity
+# Inspect and verify the vault-anchored SHA-256 audit log
 hasp audit tail --dir ~/.local/share/hasp
-
-# Verify hash chain integrity (exits non-zero if any line was modified or deleted)
 hasp audit verify --dir ~/.local/share/hasp
-
-# Per-agent summary with anomaly flags (host-exfil denials, scope-probe bursts)
 hasp audit summary --dir ~/.local/share/hasp
+hasp audit export --dir ~/.local/share/hasp --format csv --out audit.csv
 
-# Export audit log to JSON or formula-safe CSV
-hasp audit export --dir ~/.local/share/hasp --format csv --out audit-export.csv
-```
-
-## Portable backup and export
-
-Create a passphrase-encrypted `.hasp.enc` bundle (PBKDF2-HMAC-SHA512 600,000 iterations + AES-256-GCM):
-
-```bash
+# Portable encrypted backup (.hasp.enc: PBKDF2-SHA512 600k + AES-256-GCM)
 hasp export --dir ~/.local/share/hasp --out backup.hasp.enc
-```
-
-Import an encrypted bundle into a new machine or vault:
-
-```bash
 hasp import --dir ~/.local/share/hasp --in backup.hasp.enc
+
+# Optional Telegram approvals (disabled by default)
+hasp telegram enable --chat-id 123456789 --dir ~/.local/share/hasp
+hasp telegram disable --dir ~/.local/share/hasp
+
+# Emergency killswitch: revoke every active agent token immediately
+hasp revoke --all --dir ~/.local/share/hasp
 ```
 
-Metadata-only JSON export is safe by default. Plaintext secret export requires explicit `--include-values`:
+## Security and Architecture Docs
 
-```bash
-hasp export --dir ~/.local/share/hasp --format json --out metadata.json
-```
-
-## Threat model summary
-
-- **Encryption at rest:** `vault.enc` uses AES-256-GCM with 96-bit random nonces, AAD format binding, and HKDF-SHA256 subkeys.
-- **Exfiltration defense:** `hasp_http` checks `allowed_hosts`, rejects embedded credentials and private/link-local/metadata DNS targets (`127.0.0.0/8`, `169.254.0.0/16`, `::1`, `fe80::/10`), and disables HTTP redirects.
-- **Leak scrubbing:** responses, `stdout`, and `stderr` are scanned for raw, URL-encoded, Base64, and JSON-escaped forms of active secrets before returning to the agent.
-- **Hardened service deployment:** see [`deploy/haspd.service`](deploy/haspd.service), [`SECURITY.md`](SECURITY.md), and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full specification.
+- [`SECURITY.md`](SECURITY.md): cryptographic primitives, threat model, zero-disclosure guarantees, and vulnerability reporting
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): IPC protocol, MCP tool schemas, hash-chained audit format, and web console security headers
+- [`deploy/haspd.service`](deploy/haspd.service): hardened `systemd` unit running under a dedicated `hasp` system user
 
 ## License
 

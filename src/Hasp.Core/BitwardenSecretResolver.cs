@@ -243,6 +243,10 @@ public sealed class BitwardenSecretResolver : ISecretValueResolver
 
             return new BitwardenStatusResult(true, status, email, server, hasStoredSession, null);
         }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            return new BitwardenStatusResult(false, "unavailable", null, null, hasStoredSession, "Bitwarden CLI ('bw') not found in PATH. Install 'bw' to use Bitwarden Free.");
+        }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             return new BitwardenStatusResult(false, "unavailable", null, null, hasStoredSession, ex.Message);

@@ -102,7 +102,7 @@ public sealed class V2FeatureAndSecurityTests : IDisposable
                 id = "item-123",
                 name = "GitHub API",
                 type = 1,
-                login = new { username = "alpefe", password = "unused-login-pass" },
+                login = new { username = "octocat", password = "unused-login-pass" },
                 fields = new[] { new { name = "API_KEY", value = bwSecretVal, type = 1 } }
             });
             return Task.FromResult((0, itemJson, ""));
@@ -137,15 +137,15 @@ public sealed class V2FeatureAndSecurityTests : IDisposable
     // =========================================================================
 
     [Theory]
-    [InlineData("GET", "https://api.github.com/repos/alpefe/hasp/issues", true)]
-    [InlineData("POST", "https://api.github.com/repos/alpefe/hasp/issues", true)]
-    [InlineData("DELETE", "https://api.github.com/repos/alpefe/hasp/issues", false)]
+    [InlineData("GET", "https://api.github.com/repos/acme/hasp/issues", true)]
+    [InlineData("POST", "https://api.github.com/repos/acme/hasp/issues", true)]
+    [InlineData("DELETE", "https://api.github.com/repos/acme/hasp/issues", false)]
     [InlineData("GET", "https://api.github.com/repos/other/secret/issues", false)]
-    [InlineData("GET", "https://api.github.com/repos/alpefe/hasp/../other", false)]
-    [InlineData("GET", "https://api.github.com/repos/alpefe%2Fhasp/issues", false)]
-    [InlineData("GET", "https://api.github.com/repos/alpefe/hasp%252Fother", false)]
-    [InlineData("GET", "https://api.github.com/repos/alpefe/hasp%5Cother", false)]
-    [InlineData("GET", "https://api.github.com/repos/alpefe/hasp/%2e%2e/other", false)]
+    [InlineData("GET", "https://api.github.com/repos/acme/hasp/../other", false)]
+    [InlineData("GET", "https://api.github.com/repos/acme%2Fhasp/issues", false)]
+    [InlineData("GET", "https://api.github.com/repos/acme/hasp%252Fother", false)]
+    [InlineData("GET", "https://api.github.com/repos/acme/hasp%5Cother", false)]
+    [InlineData("GET", "https://api.github.com/repos/acme/hasp/%2e%2e/other", false)]
     public void HostPolicy_MethodAndPathValidation_BlocksUnauthorizedVerbsAndEncodings(
         string method, string url, bool expectedAllowed)
     {
@@ -153,7 +153,7 @@ public sealed class V2FeatureAndSecurityTests : IDisposable
             url,
             method,
             allowedMethods: ["GET", "POST"],
-            allowedPaths: ["/repos/alpefe/hasp/**"]);
+            allowedPaths: ["/repos/acme/hasp/**"]);
 
         Assert.Equal(expectedAllowed, ok);
         if (!expectedAllowed)
