@@ -52,12 +52,13 @@ MemoryDenyWriteExecute=no
 ReadWritePaths=/var/lib/hasp /run/hasp
 
 # Drop all Linux capabilities and limit sockets to Unix + IPv4/IPv6.
+# Note: @resources is kept because .NET CoreCLR calls prlimit64/sched_setaffinity at startup.
 CapabilityBoundingSet=
 AmbientCapabilities=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
-SystemCallFilter=~@privileged @resources @mount @reboot @swap @raw-io
+SystemCallFilter=~@privileged @mount @reboot @swap @raw-io
 
 [Install]
 WantedBy=multi-user.target
