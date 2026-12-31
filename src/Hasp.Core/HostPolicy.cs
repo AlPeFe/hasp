@@ -396,8 +396,9 @@ public static class HostPolicy
     }
 
     /// <summary>
-    /// Returns true for loopback (127.0.0.0/8, ::1), link-local / cloud metadata (169.254.0.0/16, fe80::/10),
-    /// and unspecified (0.0.0.0/8, ::) addresses.
+    /// Returns true for loopback (127.0.0.0/8, ::1), RFC 1918 private LAN (10.0.0.0/8, 172.16.0.0/12,
+    /// 192.168.0.0/16), CGNAT (100.64.0.0/10), link-local / cloud metadata (169.254.0.0/16, fe80::/10),
+    /// IPv6 ULA (fc00::/7), multicast/broadcast, and unspecified (0.0.0.0/8, ::) addresses.
     /// </summary>
     public static bool IsBlockedInternalAddress(IPAddress address)
     {
@@ -411,14 +412,34 @@ public static class HostPolicy
                 return true; // 127.0.0.0/8 loopback
             }
 
+            if (bytes[0] == 10)
+            {
+                return true; // 10.0.0.0/8 RFC 1918 private
+            }
+
+            if (bytes[0] == 172 && bytes[1] is >= 16 and <= 31)
+            {
+                return true; // 172.16.0.0/12 RFC 1918 private
+            }
+
+            if (bytes[0] == 192 && bytes[1] == 168)
+            {
+                return true; // 192.168.0.0/16 RFC 1918 private
+            }
+
+            if (bytes[0] == 100 && bytes[1] is >= 64 and <= 127)
+            {
+                return true; // 100.64.0.0/10 CGNAT / Tailscale
+            }
+
             if (bytes[0] == 169 && bytes[1] == 254)
             {
                 return true; // 169.254.0.0/16 link-local & cloud metadata (169.254.169.254)
             }
 
-            if (bytes[0] == 0)
+            if (bytes[0] == 0 || bytes[0] >= 224)
             {
-                return true; // 0.0.0.0/8 unspecified
+                return true; // 0.0.0.0/8 unspecified, 224.0.0.0/4 multicast, 240.0.0.0/4 reserved/broadcast
             }
 
             return false;
@@ -426,7 +447,7 @@ public static class HostPolicy
 
         if (ip.AddressFamily == AddressFamily.InterNetworkV6)
         {
-            if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.IPv6None) || ip.Equals(IPAddress.IPv6Any))
+            if (IPAddress.IsLoopback(ip) || ip.Equals(IPAddress.IPv6None) || ip.Equals(IPAddress.IPv6Any) || ip.IsIPv6Multicast)
             {
                 return true;
             }
@@ -434,6 +455,12 @@ public static class HostPolicy
             var bytes = ip.GetAddressBytes();
             // fe80::/10 link-local
             if (bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80)
+            {
+                return true;
+            }
+
+            // fc00::/7 Unique Local Address (ULA)
+            if ((bytes[0] & 0xFE) == 0xFC)
             {
                 return true;
             }

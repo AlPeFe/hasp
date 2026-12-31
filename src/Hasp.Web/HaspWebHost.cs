@@ -269,6 +269,51 @@ public static class HaspWebHost
         var telegramNotifier = options.TelegramNotifier;
         var brokerDispatcher = options.BrokerDispatcher;
         var embeddedAssets = LoadEmbeddedAssets();
+        var authFailLock = new Lock();
+        var failedAuthWindows = new Dictionary<string, Queue<DateTimeOffset>>(StringComparer.Ordinal);
+        const int maxFailedAuthPerMinute = 20;
+        const long maxBrokerRpcBytes = 1024 * 1024; // 1 MiB strict cap on remote agent RPC
+
+        bool IsAuthRateLimited(string ipKey)
+        {
+            var now = DateTimeOffset.UtcNow;
+            var cutoff = now.AddMinutes(-1);
+            lock (authFailLock)
+            {
+                if (!failedAuthWindows.TryGetValue(ipKey, out var q))
+                {
+                    return false;
+                }
+
+                while (q.Count > 0 && q.Peek() <= cutoff)
+                {
+                    q.Dequeue();
+                }
+
+                return q.Count >= maxFailedAuthPerMinute;
+            }
+        }
+
+        void RecordFailedAuth(string ipKey)
+        {
+            var now = DateTimeOffset.UtcNow;
+            var cutoff = now.AddMinutes(-1);
+            lock (authFailLock)
+            {
+                if (!failedAuthWindows.TryGetValue(ipKey, out var q))
+                {
+                    q = new Queue<DateTimeOffset>();
+                    failedAuthWindows[ipKey] = q;
+                }
+
+                while (q.Count > 0 && q.Peek() <= cutoff)
+                {
+                    q.Dequeue();
+                }
+
+                q.Enqueue(now);
+            }
+        }
 
         // Security headers + API auth/CSRF gate on every request.
         app.Use(async (context, next) =>
@@ -283,8 +328,17 @@ public static class HaspWebHost
                 context.Response.Headers["Cache-Control"] = "no-store";
                 context.Response.Headers["Pragma"] = "no-cache";
 
+                var ipKey = context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+                if (IsAuthRateLimited(ipKey))
+                {
+                    context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
+                    await WriteJsonAsync(context.Response, new { error = "Too many failed admin authentication attempts. Try again in one minute." }).ConfigureAwait(false);
+                    return;
+                }
+
                 if (!IsAuthorized(context.Request, adminToken))
                 {
+                    RecordFailedAuth(ipKey);
                     context.Response.StatusCode = StatusCodes.Status401Unauthorized;
                     await WriteJsonAsync(context.Response, new { error = "Unauthorized: missing or invalid admin bearer token." }).ConfigureAwait(false);
                     return;
@@ -334,6 +388,14 @@ public static class HaspWebHost
         {
             app.MapPost("/broker/rpc", async (HttpRequest req, CancellationToken ct) =>
             {
+                if (req.ContentLength.HasValue && req.ContentLength.Value > maxBrokerRpcBytes)
+                {
+                    return Results.Json(
+                        new BrokerRpcResponse(null, false, Error: new BrokerRpcError("payload_too_large", "Broker RPC payload exceeds 1 MiB limit.")),
+                        HaspJson.Compact,
+                        statusCode: StatusCodes.Status413PayloadTooLarge);
+                }
+
                 if (!HasValidCsrfHeader(req))
                 {
                     return Results.Json(
@@ -465,6 +527,18 @@ public static class HaspWebHost
 
             var methods = body.AllowedMethods ?? session.AllowedMethods;
             var paths = body.AllowedPaths ?? session.AllowedPaths;
+
+            // Validate all fields BEFORE consuming the single-use token so a typo doesn't burn the link.
+            try
+            {
+                NameValidation.NormalizeAllowedMethods(methods);
+                NameValidation.NormalizeAllowedPaths(paths);
+                NameValidation.ValidateEnvVarName(body.EnvVarName ?? session.EnvVarName);
+            }
+            catch (ArgumentException ex)
+            {
+                return BadRequest(ex.Message);
+            }
 
             // Consume single-use token atomically before writing so concurrent submits cannot duplicate.
             var consumed = secretRequests.TryComplete(token, backend);

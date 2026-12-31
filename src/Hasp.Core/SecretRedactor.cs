@@ -45,10 +45,11 @@ public sealed class SecretRedactor
             .ThenBy(static v => v, StringComparer.Ordinal)
             .Select(Regex.Escape);
 
+        // Avoid RegexOptions.Compiled on per-request instances to prevent dynamic IL memory churn.
         var combinedPattern = string.Join('|', orderedPatterns);
         _matcher = new Regex(
             combinedPattern,
-            RegexOptions.CultureInvariant | RegexOptions.Compiled,
+            RegexOptions.CultureInvariant,
             TimeSpan.FromSeconds(5));
     }
 
@@ -62,13 +63,21 @@ public sealed class SecretRedactor
         }
 
         var count = 0;
-        var redacted = _matcher.Replace(input, _ =>
+        try
         {
-            count++;
-            return RedactedPlaceholder;
-        });
+            var redacted = _matcher.Replace(input, _ =>
+            {
+                count++;
+                return RedactedPlaceholder;
+            });
 
-        return new RedactionResult(redacted, count);
+            return new RedactionResult(redacted, count);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            // Fail closed: never return unscrubbed text if regex scanning timed out.
+            return new RedactionResult("[REDACTED:SCAN_TIMEOUT]", 1);
+        }
     }
 
     public static RedactionResult Redact(string? input, IEnumerable<string> secretValues) =>
@@ -91,12 +100,23 @@ public sealed class SecretRedactor
             AddIfEligible(LowercasePercentHex(formEncoded), variants);
         }
 
-        // Base64 & Base64Url
+        // Base64, Base64Url, and Hex (lower/upper)
         var utf8Bytes = Encoding.UTF8.GetBytes(secret);
-        var base64 = Convert.ToBase64String(utf8Bytes);
-        AddIfEligible(base64, variants);
-        var base64Url = base64.Replace('+', '-').Replace('/', '_').TrimEnd('=');
-        AddIfEligible(base64Url, variants);
+        try
+        {
+            var base64 = Convert.ToBase64String(utf8Bytes);
+            AddIfEligible(base64, variants);
+            var base64Url = base64.Replace('+', '-').Replace('/', '_').TrimEnd('=');
+            AddIfEligible(base64Url, variants);
+
+            var hexLower = Convert.ToHexStringLower(utf8Bytes);
+            AddIfEligible(hexLower, variants);
+            AddIfEligible(hexLower.ToUpperInvariant(), variants);
+        }
+        finally
+        {
+            VaultCrypto.ZeroMemory(utf8Bytes);
+        }
 
         // JSON-escaped variants (both default strict JsonEncodedText and relaxed RFC 8259 JSON)
         var strictJson = JsonEncodedText.Encode(secret).ToString();

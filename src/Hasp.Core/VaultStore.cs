@@ -482,6 +482,12 @@ public sealed class VaultStore : IDisposable
                 throw new KeyNotFoundException($"Secret '{validName}' not found.");
             }
 
+            if (existing.Backend != SecretBackend.Local)
+            {
+                throw new InvalidOperationException(
+                    $"Secret '{validName}' uses external backend '{existing.Backend}'. Rotate it in {existing.Backend} or update its reference via SetSecret.");
+            }
+
             var updated = existing with
             {
                 Value = newValue,

@@ -501,6 +501,108 @@ public sealed class V2FeatureAndSecurityTests : IDisposable
     }
 
     // =========================================================================
+    // 8. Audit Hardening Regression Tests (LAN SSRF, Hex Redaction, Bitwarden Rotate Guard, Request Validation)
+    // =========================================================================
+
+    [Theory]
+    [InlineData("10.0.0.1", true)]
+    [InlineData("172.16.5.10", true)]
+    [InlineData("192.168.1.1", true)]
+    [InlineData("100.64.0.1", true)]
+    [InlineData("169.254.169.254", true)]
+    [InlineData("fc00::1", true)]
+    [InlineData("fd12:3456::1", true)]
+    [InlineData("1.1.1.1", false)]
+    [InlineData("93.184.216.34", false)]
+    public void HostPolicy_BlocksRfc1918CgnatAndIpv6UlaAddresses(string ipText, bool expectedBlocked)
+    {
+        var ip = IPAddress.Parse(ipText);
+        Assert.Equal(expectedBlocked, HostPolicy.IsBlockedInternalAddress(ip));
+    }
+
+    [Fact]
+    public void SecretRedactor_ScrubsHexLowerAndUpperVariants_AndBitwardenRotateRefused()
+    {
+        const string secret = "hasp_hex_test_99";
+        var hexLower = Convert.ToHexStringLower(Encoding.UTF8.GetBytes(secret));
+        var hexUpper = hexLower.ToUpperInvariant();
+
+        var res = SecretRedactor.Redact($"lower={hexLower} upper={hexUpper}", [secret]);
+        Assert.DoesNotContain(hexLower, res.RedactedText, StringComparison.Ordinal);
+        Assert.DoesNotContain(hexUpper, res.RedactedText, StringComparison.Ordinal);
+        Assert.Equal(2, res.RedactionsCount);
+
+        var dir = SubDir("bw-rotate-guard");
+        using var vault = VaultStore.InitializeWithKeyFile(dir);
+        vault.SetSecret("bw_only", "", backend: SecretBackend.Bitwarden, externalRef: "bw://myitem/password");
+        Assert.Throws<InvalidOperationException>(() => vault.RotateSecret("bw_only", "new-local-val"));
+    }
+
+    [Fact]
+    public async Task RequestSecret_InvalidPathDoesNotBurnOneTimeToken_AndBrokerRpcCapsPayload()
+    {
+        var dir = SubDir("req-validation-retry");
+        using var vault = VaultStore.InitializeWithKeyFile(dir);
+        var policy = PolicyEngine.LoadOrCreate(dir);
+        var audit = AgenticAuditLog.OpenAnchored(dir, vault);
+        var secretRequests = new SecretRequestCoordinator();
+        var (_, agentToken) = policy.CreateProfile("t3", ["shared"], allowHttp: true);
+
+        string? webUrl = null;
+        var broker = new BrokerService(vault, policy, audit, secretRequests: secretRequests, baseUrlProvider: () => webUrl);
+        await using var web = await HaspWebHost.StartAsync(
+            vault,
+            policy,
+            audit,
+            new HaspWebOptions(
+                ListenAddress: "127.0.0.1:0",
+                AdminToken: "hsp_admin_audit_reg",
+                BrokerDispatcher: broker,
+                SecretRequests: secretRequests));
+        webUrl = web.BaseUrl;
+
+        var reqRes = broker.RequestSecret(agentToken, new BrokerRequestSecretRequest("retry_key", "Testing validation"));
+        Assert.True(reqRes.Ok);
+
+        using var http = new HttpClient { BaseAddress = new Uri(web.BaseUrl) };
+
+        // Submit with invalid path (missing leading '/') -> 400, token stays Pending!
+        using (var badReq = new HttpRequestMessage(HttpMethod.Post, $"/request-api/{reqRes.Value!.Token}/submit")
+        {
+            Content = new StringContent("""{"backend":"Local","value":"valid_secret_1234","allowedPaths":["no-leading-slash"]}""", Encoding.UTF8, "application/json")
+        })
+        {
+            badReq.Headers.Add("X-Hasp-Request", "1");
+            using var badResp = await http.SendAsync(badReq);
+            Assert.Equal(HttpStatusCode.BadRequest, badResp.StatusCode);
+        }
+
+        // Retry with valid path -> succeeds!
+        using (var okReq = new HttpRequestMessage(HttpMethod.Post, $"/request-api/{reqRes.Value.Token}/submit")
+        {
+            Content = new StringContent("""{"backend":"Local","value":"valid_secret_1234","allowedPaths":["/v1/**"]}""", Encoding.UTF8, "application/json")
+        })
+        {
+            okReq.Headers.Add("X-Hasp-Request", "1");
+            using var okResp = await http.SendAsync(okReq);
+            Assert.Equal(HttpStatusCode.OK, okResp.StatusCode);
+        }
+
+        // Oversized > 1 MiB payload to /broker/rpc -> 413 Payload Too Large
+        var bigPayload = new string('A', 1024 * 1024 + 64);
+        using (var bigReq = new HttpRequestMessage(HttpMethod.Post, "/broker/rpc")
+        {
+            Content = new StringContent($"{{\"method\":\"ping\",\"pad\":\"{bigPayload}\"}}", Encoding.UTF8, "application/json")
+        })
+        {
+            bigReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", agentToken);
+            bigReq.Headers.Add("X-Hasp-Request", "1");
+            using var bigResp = await http.SendAsync(bigReq);
+            Assert.Equal(HttpStatusCode.RequestEntityTooLarge, bigResp.StatusCode);
+        }
+    }
+
+    // =========================================================================
     // Helpers
     // =========================================================================
 
