@@ -282,4 +282,96 @@ public sealed class LocalExecSecurityTests : IDisposable
         Assert.False(File.Exists(ephemeralPath));
         Assert.False(Directory.Exists(Path.GetDirectoryName(ephemeralPath)!));
     }
+
+    [Fact]
+    public void SecretRedactor_RedactsIndividualBodyLinesOfMultilineKeys()
+    {
+        var bodyLine1 = "b3BlbnNzaC1rZXktdjEAAAAACm5vbmUtbGluZTE=";
+        var bodyLine2 = "AAAAB3NzaC1lZDI1NTE5AAAAIMockSecretLine2";
+        var pem = string.Concat("-----BEGIN ", "OPENSSH PRIVATE KEY-----\n", bodyLine1, "\n", bodyLine2, "\n-----END ", "OPENSSH PRIVATE KEY-----");
+
+        var redactor = new SecretRedactor([pem]);
+        var partial = redactor.Redact($"partial leak: {bodyLine2} end");
+
+        Assert.DoesNotContain(bodyLine2, partial.RedactedText, StringComparison.Ordinal);
+        Assert.Contains("[REDACTED]", partial.RedactedText);
+        Assert.True(partial.RedactionsCount >= 1);
+    }
+
+    [Fact]
+    public async Task WebHost_BrokerRpcRateLimitsBruteForce_AndPatchUpdatesPolicyWithoutTouchingValue()
+    {
+        var dir = SubDir("web-hardening");
+        using var vault = VaultStore.InitializeWithKeyFile(dir);
+        var policy = PolicyEngine.LoadOrCreate(dir);
+        var audit = AgenticAuditLog.OpenAnchored(dir, vault);
+        var broker = new BrokerService(vault, policy, audit);
+
+        vault.SetSecret("homelab_ssh_key", "super-secret-value-stays-intact", scopes: ["infra"], requireApproval: true, allowLocalExec: false);
+
+        const string adminToken = "hsp_admin_patch_test_token";
+        await using var web = await HaspWebHost.StartAsync(
+            vault,
+            policy,
+            audit,
+            new HaspWebOptions(
+                ListenAddress: "127.0.0.1:0",
+                AdminToken: adminToken,
+                EnableRemoteBroker: true,
+                BrokerDispatcher: broker));
+
+        using var http = new HttpClient { BaseAddress = new Uri(web.BaseUrl) };
+
+        // 1. PATCH /api/secrets/{name} updates policy without modifying stored secret value.
+        using (var patchReq = new HttpRequestMessage(HttpMethod.Patch, "/api/secrets/homelab_ssh_key"))
+        {
+            patchReq.Headers.Add("Authorization", $"Bearer {adminToken}");
+            patchReq.Headers.Add("X-Hasp-Request", "1");
+            patchReq.Content = new StringContent(
+                """{"allowLocalExec":true,"requireApproval":false,"description":"Updated desc"}""",
+                Encoding.UTF8,
+                "application/json");
+            using var patchResp = await http.SendAsync(patchReq);
+            Assert.Equal(System.Net.HttpStatusCode.OK, patchResp.StatusCode);
+            var body = await patchResp.Content.ReadAsStringAsync();
+            Assert.DoesNotContain("super-secret-value-stays-intact", body, StringComparison.Ordinal);
+            Assert.Contains("\"allowLocalExec\":true", body);
+            Assert.Contains("\"requireApproval\":false", body);
+        }
+
+        // Underlying value is untouched.
+        Assert.Equal("super-secret-value-stays-intact", vault.GetSecret("homelab_ssh_key")!.Value);
+
+        // 2. Brute-force against /broker/rpc with invalid tokens triggers 429 per CF-Connecting-IP without locking out another IP.
+        for (var i = 0; i < 20; i++)
+        {
+            using var req = new HttpRequestMessage(HttpMethod.Post, "/broker/rpc");
+            req.Headers.Add("Authorization", "Bearer hsp_invalid_bruteforce_token");
+            req.Headers.Add("X-Hasp-Request", "1");
+            req.Headers.Add("CF-Connecting-IP", "203.0.113.55");
+            req.Content = new StringContent("""{"id":"1","method":"list"}""", Encoding.UTF8, "application/json");
+            using var resp = await http.SendAsync(req);
+            Assert.Equal(System.Net.HttpStatusCode.Unauthorized, resp.StatusCode);
+        }
+
+        using (var blockedReq = new HttpRequestMessage(HttpMethod.Post, "/broker/rpc"))
+        {
+            blockedReq.Headers.Add("Authorization", "Bearer hsp_invalid_bruteforce_token");
+            blockedReq.Headers.Add("X-Hasp-Request", "1");
+            blockedReq.Headers.Add("CF-Connecting-IP", "203.0.113.55");
+            blockedReq.Content = new StringContent("""{"id":"1","method":"list"}""", Encoding.UTF8, "application/json");
+            using var blockedResp = await http.SendAsync(blockedReq);
+            Assert.Equal(System.Net.HttpStatusCode.TooManyRequests, blockedResp.StatusCode);
+        }
+
+        // Different CF-Connecting-IP is NOT locked out by the attacker IP.
+        using (var otherIpReq = new HttpRequestMessage(HttpMethod.Get, "/api/health"))
+        {
+            otherIpReq.Headers.Add("Authorization", $"Bearer {adminToken}");
+            otherIpReq.Headers.Add("X-Hasp-Request", "1");
+            otherIpReq.Headers.Add("CF-Connecting-IP", "198.51.100.9");
+            using var otherResp = await http.SendAsync(otherIpReq);
+            Assert.Equal(System.Net.HttpStatusCode.OK, otherResp.StatusCode);
+        }
+    }
 }

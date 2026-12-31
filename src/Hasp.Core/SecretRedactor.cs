@@ -31,6 +31,28 @@ public sealed class SecretRedactor
             }
 
             AddVariants(secret, variants);
+
+            // For multi-line secrets (e.g. OpenSSH/PEM private keys), also scrub individual body lines
+            // so partial-line leaks cannot bypass redaction.
+            if (secret.Contains('\n', StringComparison.Ordinal))
+            {
+                foreach (var rawLine in secret.Split('\n'))
+                {
+                    var line = rawLine.Trim('\r', ' ', '\t');
+                    if (line.Length < 16)
+                    {
+                        continue;
+                    }
+
+                    if (line.StartsWith("-----BEGIN ", StringComparison.Ordinal) ||
+                        line.StartsWith("-----END ", StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    AddVariants(line, variants);
+                }
+            }
         }
 
         if (variants.Count == 0)

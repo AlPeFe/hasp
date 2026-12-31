@@ -338,7 +338,7 @@ public sealed class PolicyEngine
 
     private static readonly HashSet<string> DefaultBlockedLocalExecCommands = new(StringComparer.OrdinalIgnoreCase)
     {
-        "sh", "bash", "zsh", "dash", "fish", "csh", "tcsh", "ksh",
+        "sh", "sh.exe", "bash", "bash.exe", "zsh", "dash", "fish", "csh", "tcsh", "ksh", "busybox",
         "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe",
         "env", "printenv", "set"
     };

@@ -439,6 +439,11 @@
       const actTd = el("td", "col-actions");
       const actions = el("div", "row-actions");
 
+      const editBtn = el("button", "btn btn-ghost btn-sm", "Policy");
+      editBtn.type = "button";
+      editBtn.addEventListener("click", () => openEditSecretPolicyDrawer(s));
+      actions.appendChild(editBtn);
+
       if (!isBw) {
         const rotateBtn = el("button", "btn btn-ghost btn-sm", "Rotate");
         rotateBtn.type = "button";
@@ -608,6 +613,107 @@
           });
           closeDrawer();
           showToast("Stored secret handle " + nameInput.value.trim() + " (" + backendSelect.value + ").", "ok");
+          await loadSecrets();
+        } catch (err) {
+          errBox.textContent = err.message;
+          errBox.classList.remove("hidden");
+        } finally {
+          submitBtn.disabled = false;
+        }
+      });
+
+      container.appendChild(form);
+    });
+  }
+
+  function openEditSecretPolicyDrawer(secret) {
+    openDrawer("Edit secret policy", (container) => {
+      const form = el("form", "form-stack");
+      form.appendChild(el(
+        "div",
+        "notice-box",
+        "Updating policy for " + secret.name + ". Stored secret value is untouched and never displayed."
+      ));
+
+      const scopesInput = el("input", "input");
+      scopesInput.id = "edit-secret-scopes";
+      scopesInput.value = (secret.scopes || ["shared"]).join(", ");
+      form.appendChild(makeField("Scopes (comma-separated)", scopesInput));
+
+      const hostsInput = el("input", "input mono");
+      hostsInput.id = "edit-secret-hosts";
+      hostsInput.value = (secret.allowedHosts || []).join(", ");
+      hostsInput.placeholder = "api.github.com (blank = none)";
+      form.appendChild(makeField("Allowed hosts", hostsInput));
+
+      const methodsInput = el("input", "input mono");
+      methodsInput.id = "edit-secret-methods";
+      methodsInput.value = (secret.allowedMethods || []).join(", ");
+      methodsInput.placeholder = "GET, POST (optional)";
+      form.appendChild(makeField("Allowed HTTP methods", methodsInput));
+
+      const pathsInput = el("input", "input mono");
+      pathsInput.id = "edit-secret-paths";
+      pathsInput.value = (secret.allowedPaths || []).join(", ");
+      pathsInput.placeholder = "/v1/** (optional)";
+      form.appendChild(makeField("Allowed URL paths", pathsInput));
+
+      const envInput = el("input", "input mono");
+      envInput.id = "edit-secret-env";
+      envInput.value = secret.envVarName || "";
+      form.appendChild(makeField("Env var name", envInput));
+
+      const descInput = el("input", "input");
+      descInput.id = "edit-secret-desc";
+      descInput.value = secret.description || "";
+      form.appendChild(makeField("Description", descInput));
+
+      const checks = el("div", "checkbox-group");
+      const localExecCb = makeCheckbox("edit-secret-local-exec", "Allow blind local subprocess injection (hasp run / hasp_local_exec)", Boolean(secret.allowLocalExec));
+      const askCb = makeCheckbox("edit-secret-ask", "Require human approval on each blind use (ask)", Boolean(secret.requireApproval));
+      const rawAskCb = makeCheckbox("edit-secret-raw-ask", "Allow one-time human-approved raw read (break-glass)", Boolean(secret.allowApprovalRawRead));
+      const rawCb = makeCheckbox("edit-secret-raw", "Allow automatic raw read via hasp_get (requires profile opt-in)", Boolean(secret.allowRawRead));
+      checks.appendChild(localExecCb.label);
+      checks.appendChild(askCb.label);
+      checks.appendChild(rawAskCb.label);
+      checks.appendChild(rawCb.label);
+      form.appendChild(checks);
+
+      const errBox = el("p", "form-error hidden");
+      form.appendChild(errBox);
+
+      const actions = el("div", "form-actions");
+      const cancelBtn = el("button", "btn btn-ghost", "Cancel");
+      cancelBtn.type = "button";
+      cancelBtn.addEventListener("click", closeDrawer);
+      const submitBtn = el("button", "btn btn-primary", "Save policy");
+      submitBtn.type = "submit";
+      actions.appendChild(cancelBtn);
+      actions.appendChild(submitBtn);
+      form.appendChild(actions);
+
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        errBox.classList.add("hidden");
+        submitBtn.disabled = true;
+        try {
+          await apiFetch("/api/secrets/" + encodeURIComponent(secret.name), {
+            method: "PATCH",
+            json: {
+              description: descInput.value.trim(),
+              scopes: parseCsvList(scopesInput.value),
+              allowedHosts: parseCsvList(hostsInput.value),
+              allowedMethods: parseCsvList(methodsInput.value),
+              allowedPaths: parseCsvList(pathsInput.value),
+              envVarName: envInput.value.trim(),
+              allowLocalExec: localExecCb.input.checked,
+              requireApproval: askCb.input.checked,
+              allowApprovalRawRead: rawAskCb.input.checked,
+              allowRawRead: rawCb.input.checked,
+            },
+          });
+          closeDrawer();
+          showToast("Updated policy for " + secret.name + ".", "ok");
           await loadSecrets();
         } catch (err) {
           errBox.textContent = err.message;

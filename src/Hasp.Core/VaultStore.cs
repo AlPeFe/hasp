@@ -392,6 +392,63 @@ public sealed class VaultStore : IDisposable
         }
     }
 
+    /// <summary>
+    /// Updates policy/metadata fields of an existing secret without touching or returning its stored value.
+    /// </summary>
+    public SecretMetadata UpdateSecretPolicy(
+        string name,
+        string? description = null,
+        IEnumerable<string>? scopes = null,
+        IEnumerable<string>? allowedHosts = null,
+        IEnumerable<string>? allowedMethods = null,
+        IEnumerable<string>? allowedPaths = null,
+        string? envVarName = null,
+        bool clearEnvVarName = false,
+        IEnumerable<string>? tags = null,
+        bool? allowRawRead = null,
+        bool? requireApproval = null,
+        bool? allowApprovalRawRead = null,
+        bool? allowLocalExec = null)
+    {
+        var validName = NameValidation.ValidateSecretName(name);
+
+        string[]? normScopes = scopes is not null ? NameValidation.NormalizeScopes(scopes, defaultToShared: true) : null;
+        string[]? normHosts = allowedHosts is not null ? NameValidation.NormalizeAllowedHosts(allowedHosts) : null;
+        string[]? normMethods = allowedMethods is not null ? NameValidation.NormalizeAllowedMethods(allowedMethods) : null;
+        string[]? normPaths = allowedPaths is not null ? NameValidation.NormalizeAllowedPaths(allowedPaths) : null;
+        string[]? normTags = tags is not null ? NameValidation.NormalizeTags(tags) : null;
+        string? validEnvVar = envVarName is not null && !clearEnvVarName ? NameValidation.ValidateEnvVarName(envVarName) : null;
+
+        lock (_sync)
+        {
+            ThrowIfDisposed();
+            if (!_secrets.TryGetValue(validName, out var existing))
+            {
+                throw new KeyNotFoundException($"Secret '{validName}' not found.");
+            }
+
+            var updated = existing with
+            {
+                Description = description ?? existing.Description,
+                Scopes = normScopes ?? existing.Scopes,
+                AllowedHosts = normHosts ?? existing.AllowedHosts,
+                AllowedMethods = normMethods ?? existing.AllowedMethods,
+                AllowedPaths = normPaths ?? existing.AllowedPaths,
+                EnvVarName = clearEnvVarName ? null : (envVarName is not null ? validEnvVar : existing.EnvVarName),
+                Tags = normTags ?? existing.Tags,
+                AllowRawRead = allowRawRead ?? existing.AllowRawRead,
+                RequireApproval = requireApproval ?? existing.RequireApproval,
+                AllowApprovalRawRead = allowApprovalRawRead ?? existing.AllowApprovalRawRead,
+                AllowLocalExec = allowLocalExec ?? existing.AllowLocalExec,
+                UpdatedAt = DateTimeOffset.UtcNow
+            };
+
+            _secrets[validName] = updated;
+            SaveLocked();
+            return updated.ToMetadata();
+        }
+    }
+
     public AuditAnchor? GetAuditAnchor()
     {
         lock (_sync)

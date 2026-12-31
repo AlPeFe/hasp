@@ -271,8 +271,27 @@ public static class HaspWebHost
         var embeddedAssets = LoadEmbeddedAssets();
         var authFailLock = new Lock();
         var failedAuthWindows = new Dictionary<string, Queue<DateTimeOffset>>(StringComparer.Ordinal);
+        var globalFailedAuthWindow = new Queue<DateTimeOffset>();
         const int maxFailedAuthPerMinute = 20;
+        const int maxGlobalFailedAuthPerMinute = 200;
         const long maxBrokerRpcBytes = 1024 * 1024; // 1 MiB strict cap on remote agent RPC
+
+        static string GetClientIpKey(HttpContext ctx)
+        {
+            var remoteIp = ctx.Connection.RemoteIpAddress;
+            var remoteStr = remoteIp?.ToString() ?? "unknown";
+            // Trust CF-Connecting-IP only when the direct TCP peer is loopback or private LAN/container (e.g. cloudflared).
+            if (remoteIp is not null && HostPolicy.IsBlockedInternalAddress(remoteIp))
+            {
+                var cfIp = ctx.Request.Headers["CF-Connecting-IP"].FirstOrDefault()?.Trim();
+                if (!string.IsNullOrWhiteSpace(cfIp) && cfIp.Length <= 64)
+                {
+                    return "cf:" + cfIp;
+                }
+            }
+
+            return remoteStr;
+        }
 
         bool IsAuthRateLimited(string ipKey)
         {
@@ -280,6 +299,16 @@ public static class HaspWebHost
             var cutoff = now.AddMinutes(-1);
             lock (authFailLock)
             {
+                while (globalFailedAuthWindow.Count > 0 && globalFailedAuthWindow.Peek() <= cutoff)
+                {
+                    globalFailedAuthWindow.Dequeue();
+                }
+
+                if (globalFailedAuthWindow.Count >= maxGlobalFailedAuthPerMinute)
+                {
+                    return true;
+                }
+
                 if (!failedAuthWindows.TryGetValue(ipKey, out var q))
                 {
                     return false;
@@ -300,6 +329,13 @@ public static class HaspWebHost
             var cutoff = now.AddMinutes(-1);
             lock (authFailLock)
             {
+                while (globalFailedAuthWindow.Count > 0 && globalFailedAuthWindow.Peek() <= cutoff)
+                {
+                    globalFailedAuthWindow.Dequeue();
+                }
+
+                globalFailedAuthWindow.Enqueue(now);
+
                 if (!failedAuthWindows.TryGetValue(ipKey, out var q))
                 {
                     q = new Queue<DateTimeOffset>();
@@ -328,11 +364,11 @@ public static class HaspWebHost
                 context.Response.Headers["Cache-Control"] = "no-store";
                 context.Response.Headers["Pragma"] = "no-cache";
 
-                var ipKey = context.Connection.RemoteIpAddress?.ToString() ?? "unknown";
+                var ipKey = GetClientIpKey(context);
                 if (IsAuthRateLimited(ipKey))
                 {
                     context.Response.StatusCode = StatusCodes.Status429TooManyRequests;
-                    await WriteJsonAsync(context.Response, new { error = "Too many failed admin authentication attempts. Try again in one minute." }).ConfigureAwait(false);
+                    await WriteJsonAsync(context.Response, new { error = "Too many failed authentication attempts. Try again in one minute." }).ConfigureAwait(false);
                     return;
                 }
 
@@ -388,6 +424,15 @@ public static class HaspWebHost
         {
             app.MapPost("/broker/rpc", async (HttpRequest req, CancellationToken ct) =>
             {
+                var ipKey = GetClientIpKey(req.HttpContext);
+                if (IsAuthRateLimited(ipKey))
+                {
+                    return Results.Json(
+                        new BrokerRpcResponse(null, false, Error: new BrokerRpcError("rate_limited", "Too many failed authentication attempts. Try again in one minute.", AuditDecision.DenyRateLimit)),
+                        HaspJson.Compact,
+                        statusCode: StatusCodes.Status429TooManyRequests);
+                }
+
                 if (req.ContentLength.HasValue && req.ContentLength.Value > maxBrokerRpcBytes)
                 {
                     return Results.Json(
@@ -407,6 +452,7 @@ public static class HaspWebHost
                 var agentToken = ExtractBearerToken(req);
                 if (string.IsNullOrWhiteSpace(agentToken))
                 {
+                    RecordFailedAuth(ipKey);
                     return Results.Json(
                         new BrokerRpcResponse(null, false, Error: new BrokerRpcError("unauthorized", "Missing agent Bearer token.", AuditDecision.DenyPolicy)),
                         HaspJson.Compact,
@@ -431,6 +477,11 @@ public static class HaspWebHost
                     cfEmail,
                     ct).ConfigureAwait(false);
 
+                if (!rpcResp.Ok && rpcResp.Error?.Code == "unauthorized")
+                {
+                    RecordFailedAuth(ipKey);
+                }
+
                 var statusCode = rpcResp.Ok
                     ? StatusCodes.Status200OK
                     : (rpcResp.Error?.Code == "unauthorized" ? StatusCodes.Status401Unauthorized : StatusCodes.Status200OK);
@@ -440,8 +491,14 @@ public static class HaspWebHost
         }
 
         // One-time secret request API (fnox MCP style; capability is the 192-bit single-use token).
-        app.MapGet("/request-api/{token}", (string token) =>
+        app.MapGet("/request-api/{token}", (string token, HttpRequest req) =>
         {
+            var ipKey = GetClientIpKey(req.HttpContext);
+            if (IsAuthRateLimited(ipKey))
+            {
+                return Results.Json(new { error = "Too many invalid token requests. Try again in one minute." }, HaspJson.Compact, statusCode: StatusCodes.Status429TooManyRequests);
+            }
+
             if (secretRequests is null)
             {
                 return NotFound("Secret requests are not enabled.");
@@ -450,6 +507,7 @@ public static class HaspWebHost
             var session = secretRequests.GetSession(token);
             if (session is null)
             {
+                RecordFailedAuth(ipKey);
                 return NotFound("Secret request not found or expired.");
             }
 
@@ -706,6 +764,62 @@ public static class HaspWebHost
                     note: $"Stored via web console (backend={meta.Backend})");
 
                 return Results.Json(meta, HaspJson.Compact, statusCode: StatusCodes.Status201Created);
+            }
+            catch (ArgumentException ex)
+            {
+                return BadRequest(ex.Message);
+            }
+        });
+
+        app.MapPatch("/api/secrets/{name}", async (string name, HttpRequest req) =>
+        {
+            var body = await ReadJsonAsync<UpdateSecretPolicyRequest>(req).ConfigureAwait(false);
+            if (body is null)
+            {
+                return BadRequest("Invalid JSON request body.");
+            }
+
+            if (body.AllowedHosts is not null)
+            {
+                foreach (var pattern in body.AllowedHosts)
+                {
+                    if (!HostPolicy.IsValidHostPattern(pattern))
+                    {
+                        return BadRequest($"Invalid allowed host pattern '{pattern}'.");
+                    }
+                }
+            }
+
+            try
+            {
+                var validated = NameValidation.ValidateSecretName(name);
+                var updated = vault.UpdateSecretPolicy(
+                    name: validated,
+                    description: body.Description,
+                    scopes: body.Scopes,
+                    allowedHosts: body.AllowedHosts,
+                    allowedMethods: body.AllowedMethods,
+                    allowedPaths: body.AllowedPaths,
+                    envVarName: body.EnvVarName,
+                    clearEnvVarName: body.EnvVarName is not null && string.IsNullOrWhiteSpace(body.EnvVarName),
+                    tags: body.Tags,
+                    allowRawRead: body.AllowRawRead,
+                    requireApproval: body.RequireApproval,
+                    allowApprovalRawRead: body.AllowApprovalRawRead,
+                    allowLocalExec: body.AllowLocalExec);
+
+                auditLog.Append(
+                    agentProfile: "admin",
+                    action: "secret_policy_update",
+                    decision: AuditDecision.Allow,
+                    secretName: updated.Name,
+                    note: $"Updated policy via web console (localExec={updated.AllowLocalExec}, ask={updated.RequireApproval})");
+
+                return Results.Json(updated, HaspJson.Compact);
+            }
+            catch (KeyNotFoundException ex)
+            {
+                return NotFound(ex.Message);
             }
             catch (ArgumentException ex)
             {
@@ -1332,6 +1446,19 @@ public static class HaspWebHost
         bool? AllowLocalExec);
 
     private sealed record RotateSecretRequest(string Value);
+
+    private sealed record UpdateSecretPolicyRequest(
+        string? Description,
+        string[]? Scopes,
+        string[]? AllowedHosts,
+        string[]? AllowedMethods,
+        string[]? AllowedPaths,
+        string? EnvVarName,
+        string[]? Tags,
+        bool? AllowRawRead,
+        bool? RequireApproval,
+        bool? AllowApprovalRawRead,
+        bool? AllowLocalExec);
 
     private sealed record CreateProfileRequest(
         string Name,
